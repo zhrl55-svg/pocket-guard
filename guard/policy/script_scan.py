@@ -45,7 +45,7 @@ _SCRIPT_SUFFIX_KIND = {
 # 跨进程文件级 sha256 缓存文件名（放在 .guard/ 下，受自保护规则保护）
 _DISK_CACHE_NAME = "script_scan_cache_v2.json"
 # 扫描器判定逻辑版本盐：任何规则/AST/常量求值改动升级它，强制旧缓存失效
-SCANNER_LOGIC_VERSION = "0.4.0-r9"
+SCANNER_LOGIC_VERSION = "0.4.0-r10"
 _DISK_CACHE_MAX = 512
 
 # 严重度排序：deny > ask > allow
@@ -343,6 +343,10 @@ def extract_script_invocations(command: str, cwd: str, extra_base: str | None = 
     return uniq
 
 
+def _dotted_simple(n: ast.AST) -> str:
+    return n.id if isinstance(n, ast.Name) else ""
+
+
 def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
     """尽力静态求值字符串常量（字面量、sys.executable 及别名、已赋值变量、+ 拼接、os.path.join、sep.join、简单 f-string）。"""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -431,6 +435,21 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
                 if leaf_fn == "normpath":
                     return os.path.normpath(recv)
                 return recv
+        if leaf_fn == "get" and isinstance(node.func, ast.Attribute) and node.args:
+            d_val = env.get(_dotted_simple(node.func.value)) if isinstance(node.func.value, ast.Name) else None
+            k_val = _const_str(node.args[0], env)
+            if isinstance(d_val, dict) and k_val is not None and k_val in d_val:
+                return str(d_val[k_val])
+        if leaf_fn == "format" and isinstance(node.func, ast.Attribute):
+            tmpl = _const_str(node.func.value, env)
+            if tmpl is not None:
+                pos_args = [_const_str(a, env) for a in node.args]
+                kw_args = {kw.arg: _const_str(kw.value, env) for kw in node.keywords if kw.arg}
+                if all(v is not None for v in pos_args) and all(v is not None for v in kw_args.values()):
+                    try:
+                        return tmpl.format(*pos_args, **kw_args)
+                    except Exception:
+                        pass
         if leaf_fn in ("lower", "upper", "strip") and isinstance(node.func, ast.Attribute):
             recv = _const_str(node.func.value, env)
             if recv is not None:
@@ -446,6 +465,17 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
             return l.rstrip("/\\") + "/" + r.lstrip("/\\")
     if isinstance(node, ast.Subscript):
         sl = node.slice
+        # 字典字面量或字典变量下标取值
+        if isinstance(node.value, ast.Name) and isinstance(env.get(node.value.id), dict) and isinstance(sl, ast.Constant):
+            dv = env[node.value.id].get(sl.value)
+            if isinstance(dv, str):
+                return dv
+        if isinstance(node.value, ast.Dict):
+            for kk, vv in zip(node.value.keys, node.value.values):
+                if isinstance(kk, ast.Constant) and isinstance(sl, ast.Constant) and kk.value == sl.value:
+                    vs = _const_str(vv, env)
+                    if vs is not None:
+                        return vs
         # 先判断是否为列表/元组：避免把列表空格拼接成字符串后取下标得到单个字符
         lst_v = _const_list_str(node.value, env)
         if lst_v is not None and isinstance(sl, ast.Constant) and isinstance(sl.value, int):
@@ -497,6 +527,9 @@ def _all_static_strings(node: ast.AST, env: dict[str, Any]) -> list[str]:
                 elif isinstance(node.op, ast.Div):
                     out.append(l.rstrip("/\\") + "/" + r.lstrip("/\\"))
     elif isinstance(node, ast.Subscript):
+        if isinstance(node.value, ast.Dict):
+            for vv in node.value.values:
+                out.extend(_all_static_strings(vv, env))
         l = _const_list_str(node.value, env)
         if l is not None:
             out.extend(l)
@@ -674,13 +707,30 @@ def _scan_python_ast(
     env_history: list[dict[str, Any]] = []
 
     def _snap_env() -> None:
-        snap = {k: (list(v) if isinstance(v, list) else v) for k, v in env.items()}
+        snap = {k: (list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v)) for k, v in env.items()}
         if snap not in env_history:
             env_history.append(snap)
             if len(env_history) > 24:
                 env_history.pop(0)
 
     for st in ordered_assign_nodes:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], (ast.Tuple, ast.List)) and isinstance(st.value, (ast.List, ast.Tuple)):
+            t_elts = st.targets[0].elts
+            v_elts = st.value.elts
+            if len(t_elts) == len(v_elts):
+                for te, ve in zip(t_elts, v_elts):
+                    if isinstance(te, ast.Name):
+                        tv = _const_str(ve, env)
+                        if tv is not None:
+                            env[te.id] = tv
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Dict):
+            dmap: dict[str, str] = {}
+            for kk, vv in zip(st.value.keys, st.value.values):
+                if isinstance(kk, ast.Constant) and isinstance(kk.value, str):
+                    vv_s = _const_str(vv, env)
+                    if vv_s is not None:
+                        dmap[kk.value] = vv_s
+            env[st.targets[0].id] = dmap
         if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
             val_node = st.value
             s_list = _const_list_str(val_node, env)
