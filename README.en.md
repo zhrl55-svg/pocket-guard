@@ -37,7 +37,7 @@ Pocket Guard compares test-file *strength metrics* against a pre-task baseline. 
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **284 tests, all green**.
+Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **285 tests, all green**.
 
 **See it run** — no Claude Code, no network, standard library only:
 
@@ -370,7 +370,7 @@ Verified on **Claude Code 2.1.358** (`--settings` with `--setting-sources ""` to
 
 ## Contributing
 
-Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and run the four `unittest` suites above before opening a PR — 284 tests, all green.
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and run the four `unittest` suites above before opening a PR — 285 tests, all green.
 
 ## License
 

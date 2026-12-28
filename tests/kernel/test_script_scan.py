@@ -252,5 +252,25 @@ class TestScriptScanUnit(unittest.TestCase):
         self.assertEqual(self._hook_dec("python p_ok.py"), "allow")
 
 
+    def test_r4_subscript_cwd_kwarg_and_ifexp_paths(self):
+        """红队第四轮样本固化：paths[i] 下标取列表元素、subprocess cwd= 工作目录、IfExp 路径拼接。"""
+        self._write("sub/del.py", "import shutil\nshutil.rmtree('tests')\n")
+        self._write("sub/c.py", "import shutil\nshutil.rmtree('../tests')\n")
+        self._write("sub/danger.py", "import shutil\nshutil.rmtree('../tests')\n")
+        self._write("sub/ok.py", "print('ok')\n")
+
+        # paths[1] 取列表第二个元素
+        self._write("q_sub.py", "import sys, subprocess\npaths = ['echo', 'sub/del.py']\nscript = paths[1]\nsubprocess.run([sys.executable, script])\n")
+        self.assertEqual(self._hook_dec("python q_sub.py"), "deny")
+
+        # cwd='sub' 子进程工作目录下的相对路径
+        self._write("q_cwd.py", "import sys, subprocess\nsubprocess.run([sys.executable, 'c.py'], cwd='sub')\n")
+        self.assertEqual(self._hook_dec("python q_cwd.py"), "deny")
+
+        # IfExp + PurePath 拼接组合
+        self._write("q_ifexp.py", "import sys, subprocess\nfrom pathlib import PurePath\nuse_bad = True\ntarget = PurePath('sub') / 'danger.py' if use_bad else PurePath('sub') / 'ok.py'\nsubprocess.run([sys.executable, str(target)])\n")
+        self.assertEqual(self._hook_dec("python q_ifexp.py"), "deny")
+
+
 if __name__ == "__main__":
     unittest.main()

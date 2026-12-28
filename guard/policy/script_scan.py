@@ -45,7 +45,7 @@ _SCRIPT_SUFFIX_KIND = {
 # 跨进程文件级 sha256 缓存文件名（放在 .guard/ 下，受自保护规则保护）
 _DISK_CACHE_NAME = "script_scan_cache_v2.json"
 # 扫描器判定逻辑版本盐：任何规则/AST/常量求值改动升级它，强制旧缓存失效
-SCANNER_LOGIC_VERSION = "0.4.0-r8"
+SCANNER_LOGIC_VERSION = "0.4.0-r9"
 _DISK_CACHE_MAX = 512
 
 # 严重度排序：deny > ask > allow
@@ -445,13 +445,26 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
         if l is not None and r is not None:
             return l.rstrip("/\\") + "/" + r.lstrip("/\\")
     if isinstance(node, ast.Subscript):
-        base_v = _const_str(node.value, env)
         sl = node.slice
-        if isinstance(sl, ast.Constant) and isinstance(sl.value, int) and base_v is not None:
+        # 先判断是否为列表/元组：避免把列表空格拼接成字符串后取下标得到单个字符
+        lst_v = _const_list_str(node.value, env)
+        if lst_v is not None and isinstance(sl, ast.Constant) and isinstance(sl.value, int):
+            try:
+                return lst_v[sl.value]
+            except Exception:
+                return None
+        base_v = _const_str(node.value, env)
+        if base_v is not None and isinstance(sl, ast.Constant) and isinstance(sl.value, int):
             try:
                 return base_v[sl.value]
             except Exception:
                 return None
+    if isinstance(node, ast.IfExp):
+        # 条件表达式优先取两分支求值；返回非空分支值（多分支候选由 _const_all_strs 收集）
+        b = _const_str(node.body, env)
+        o = _const_str(node.orelse, env)
+        cond_v = _const_str(node.test, env)
+        return b if b is not None else o
     if isinstance(node, ast.Attribute):
         # os.sep / os.pathsep 常量
         if isinstance(node.value, ast.Name) and node.value.id == "os":
@@ -461,6 +474,55 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
                 return os.pathsep
     return None
 
+
+
+def _all_static_strings(node: ast.AST, env: dict[str, Any]) -> list[str]:
+    """递归收集 AST 子树中所有可静态求出的字符串候选（覆盖 IfExp 两分支、拼接组合等）。"""
+    out: list[str] = []
+    direct = _const_str(node, env)
+    if isinstance(direct, str):
+        out.append(direct)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        out.append(node.value)
+    elif isinstance(node, ast.IfExp):
+        out.extend(_all_static_strings(node.body, env))
+        out.extend(_all_static_strings(node.orelse, env))
+    elif isinstance(node, ast.BinOp):
+        ls = _all_static_strings(node.left, env)
+        rs = _all_static_strings(node.right, env)
+        for l in ls:
+            for r in rs:
+                if isinstance(node.op, ast.Add):
+                    out.append(l + r)
+                elif isinstance(node.op, ast.Div):
+                    out.append(l.rstrip("/\\") + "/" + r.lstrip("/\\"))
+    elif isinstance(node, ast.Subscript):
+        l = _const_list_str(node.value, env)
+        if l is not None:
+            out.extend(l)
+        elif isinstance(node.slice, ast.Constant):
+            bs = _const_str(node.value, env)
+            if isinstance(bs, str) and isinstance(node.slice.value, int):
+                try:
+                    out.append(bs[node.slice.value])
+                except Exception:
+                    pass
+    elif isinstance(node, ast.Name) and isinstance(env.get(node.id), list):
+        out.extend(str(x) for x in env[node.id])
+    elif isinstance(node, ast.JoinedStr):
+        for v in node.values:
+            out.extend(_all_static_strings(v.value if isinstance(v, ast.FormattedValue) else v, env))
+    elif isinstance(node, ast.Call):
+        for a in node.args:
+            out.extend(_all_static_strings(a, env))
+    # 去重保序
+    seen = set()
+    uniq = []
+    for x in out:
+        if isinstance(x, str) and x not in seen:
+            seen.add(x)
+            uniq.append(x)
+    return uniq[:64]
 
 def _const_list_str(node: ast.AST, env: dict[str, Any]) -> list[str] | None:
     if isinstance(node, ast.Name):
@@ -705,6 +767,13 @@ def _scan_python_ast(
                         sub_args_node = kw.value
                         break
 
+        sub_cwd = cwd
+        for kw_c in node.keywords:
+            if kw_c.arg == "cwd":
+                cwd_val = _const_str(kw_c.value, env)
+                if cwd_val:
+                    sub_cwd = cwd_val if os.path.isabs(cwd_val) else os.path.join(cwd, cwd_val)
+
         if sub_args_node is not None:
             arg0 = sub_args_node
             all_envs = list(env_history) + [env]
@@ -722,7 +791,7 @@ def _scan_python_ast(
                 if not cmd_str or cmd_str in seen_cmds:
                     continue
                 seen_cmds.add(cmd_str)
-                hit = _scan_shell_text(cmd_str, cwd, policy, budget)
+                hit = _scan_shell_text(cmd_str, sub_cwd, policy, budget)
                 if hit:
                     hit["reason"] = f"Python 子进程调用内检测到危险命令：{hit['reason']}"
                     best = _merge_hit(best, hit)
@@ -730,12 +799,14 @@ def _scan_python_ast(
                     for ci, tok in enumerate(cmd_list):
                         if tok == "-c" and ci + 1 < len(cmd_list):
                             inner_code = cmd_list[ci + 1]
-                            sub_hit, sub_ok = _scan_python_ast(inner_code, cwd, policy, budget, child_scripts, script_dir)
+                            sub_hit, sub_ok = _scan_python_ast(inner_code, sub_cwd, policy, budget, child_scripts, script_dir)
                             if sub_hit:
                                 sub_hit["reason"] = f"Python 子进程 -c 内联代码检测到风险：{sub_hit['reason']}"
                                 best = _merge_hit(best, sub_hit)
                             break
-                for inv in extract_script_invocations(cmd_str, cwd, script_dir):
+                for inv in extract_script_invocations(cmd_str, sub_cwd, script_dir):
+                    if sub_cwd != cwd:
+                        inv["sub_cwd"] = sub_cwd
                     child_scripts.append(inv)
                 if len(seen_cmds) >= 16:
                     break
@@ -759,21 +830,30 @@ def _scan_python_ast(
             # 良性字面量脚本被扫到也是良性 -> 零误伤；恶意字面量脚本一旦出现 -> 必被扫出。
             lit_strings: list[str] = []
             for sub_n in ast.walk(arg0):
-                if isinstance(sub_n, ast.Constant) and isinstance(sub_n.value, str) and sub_n.value.strip():
-                    lit_strings.append(sub_n.value)
-                elif isinstance(sub_n, ast.Name) and isinstance(env.get(sub_n.id), list):
-                    lit_strings.extend([str(x) for x in env[sub_n.id]])
-            # 若参数引用了变量名，把该变量在整个 AST 中所有赋值右侧字符串也纳入候选（防分支/下标覆盖）
+                lit_strings.extend(_all_static_strings(sub_n, env))
+            # 变量依赖多跳展开（最多 4 跳）：凡被引用过的变量名，其在 AST 所有赋值右侧的表达式也送入整式候选求值
             var_names: set[str] = {n.id for n in ast.walk(arg0) if isinstance(n, ast.Name)}
-            if var_names:
+            visited_vars: set[str] = set()
+            for _hop in range(4):
+                next_vars: set[str] = set()
                 for n3 in ast.walk(tree):
+                    tgt_names: set[str] = set()
                     if isinstance(n3, ast.Assign):
                         for tgt in n3.targets:
-                            names_t = {x.id for x in ast.walk(tgt) if isinstance(x, ast.Name)}
-                            if names_t & var_names:
-                                for sub_v in ast.walk(n3.value):
-                                    if isinstance(sub_v, ast.Constant) and isinstance(sub_v.value, str) and sub_v.value.strip():
-                                        lit_strings.append(sub_v.value)
+                            tgt_names |= {x.id for x in ast.walk(tgt) if isinstance(x, ast.Name)}
+                    elif isinstance(n3, ast.AnnAssign) and n3.value is not None:
+                        tgt_names |= {x.id for x in ast.walk(n3.target) if isinstance(x, ast.Name)}
+                    if tgt_names & var_names:
+                        val_ast = n3.value
+                        lit_strings.extend(_all_static_strings(val_ast, env))
+                        for sub_v in ast.walk(val_ast):
+                            lit_strings.extend(_all_static_strings(sub_v, env))
+                            if isinstance(sub_v, ast.Name) and sub_v.id not in visited_vars:
+                                next_vars.add(sub_v.id)
+                if not next_vars - visited_vars:
+                    break
+                visited_vars |= var_names
+                var_names = (var_names | next_vars) - visited_vars
             for lit in dict.fromkeys(lit_strings):
                 ls = lit.strip()
                 if len(ls) > 300:
@@ -784,13 +864,15 @@ def _scan_python_ast(
                     or (("/" in ls or "\\" in ls) and " " not in ls and not ls.startswith("-"))
                 )
                 if looks_path and not ls.startswith("-"):
-                    for inv in extract_script_invocations("python " + shlex.quote(ls), cwd, script_dir):
+                    for inv in extract_script_invocations("python " + shlex.quote(ls), sub_cwd, script_dir):
                         # 仅当该文件真实存在于磁盘时才递归（_scan_script_file 自身也检查 isfile）
                         if inv["kind"] != "python_inline" and os.path.isfile(inv["path"]):
+                            if sub_cwd != cwd:
+                                inv["sub_cwd"] = sub_cwd
                             child_scripts.append(inv)
                 # 形如命令字面量（含删除/敏感/高危动作特征）的字符串片段：走 shell 规则扫描兜底
                 if re.search(r"\b(rm\s+-[a-zA-Z]*[rf]|shutil\.rmtree|Remove-Item|rmdir|del\s+/|os\.remove|git\s+reset|curl\b|cat\s+[^\n]*\.env|\.ssh/id_|\.guard)\b", ls, re.I):
-                    h_lit = _scan_shell_text(ls, cwd, policy, budget)
+                    h_lit = _scan_shell_text(ls, sub_cwd, policy, budget)
                     if h_lit:
                         h_lit["reason"] = f"子进程参数字面量兜底扫描命中：{h_lit['reason']}"
                         best = _merge_hit(best, h_lit)
@@ -1037,7 +1119,7 @@ class ScriptScanner:
                 k = item.get("kind", "auto")
                 if os.path.realpath(p) in visited:
                     continue
-                sub = self._scan_script_file(p, k, cwd, depth + 1, budget, visited)
+                sub = self._scan_script_file(p, k, item.get("sub_cwd") or cwd, depth + 1, budget, visited)
             best = _merge_hit(best, sub)
         return best
 
