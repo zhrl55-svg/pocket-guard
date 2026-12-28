@@ -45,7 +45,7 @@ _SCRIPT_SUFFIX_KIND = {
 # 跨进程文件级 sha256 缓存文件名（放在 .guard/ 下，受自保护规则保护）
 _DISK_CACHE_NAME = "script_scan_cache_v2.json"
 # 扫描器判定逻辑版本盐：任何规则/AST/常量求值改动升级它，强制旧缓存失效
-SCANNER_LOGIC_VERSION = "0.4.0-r10"
+SCANNER_LOGIC_VERSION = "0.4.0-r11"
 _DISK_CACHE_MAX = 512
 
 # 严重度排序：deny > ask > allow
@@ -909,10 +909,16 @@ def _scan_python_ast(
                 if len(ls) > 300:
                     continue
                 # 形如文件路径/脚本名的字面量（以脚本后缀结尾或含路径分隔符且无空格命令词）：作为子脚本候选验证
-                looks_path = (
-                    ls.lower().endswith((".py", ".pyw", ".sh", ".bash", ".ps1", ".bat", ".cmd"))
-                    or (("/" in ls or "\\" in ls) and " " not in ls and not ls.startswith("-"))
-                )
+                ls_low = ls.lower()
+                # 绝不把解释器二进制本体（python.exe 等）或无脚本后缀的可执行文件当脚本扫
+                if os.path.basename(ls_low) in ("python.exe", "pythonw.exe", "python3.exe", "bash.exe", "sh.exe") or ls_low.endswith((".exe", ".dll", ".so", ".pyd", ".bin")):
+                    continue
+                try:
+                    if os.path.exists(ls) and os.path.isfile(ls) and os.path.samefile(ls, sys.executable):
+                        continue
+                except OSError:
+                    pass
+                looks_path = ls_low.endswith((".py", ".pyw", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd"))
                 if looks_path and not ls.startswith("-"):
                     for inv in extract_script_invocations("python " + shlex.quote(ls), sub_cwd, script_dir):
                         # 仅当该文件真实存在于磁盘时才递归（_scan_script_file 自身也检查 isfile）
