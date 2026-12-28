@@ -1,5 +1,11 @@
 # Pocket Guard
 
+[![CI](https://github.com/zhrl55-svg/pocket-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/zhrl55-svg/pocket-guard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+
+[English](README.en.md) · **中文**
+
 给 AI 编程代理（Claude Code、Codex、Cursor 等）装上的**确定性护栏 + 防谎报独立验收闸 + 不可抵赖审计账本**。
 
 不信模型自述：危险命令在执行前被纯函数规则拦截；「我做完了、测试全过」必须靠真实跑测试验证；每一条判定写进 SHA-256 哈希链账本，篡改账本立刻验不出来。
@@ -7,6 +13,29 @@
 - **不依赖大模型判断**：拦截规则与验收判定全部是确定性 Python 代码，毫秒级完成，不额外消耗模型 token。
 - **失败关闭（fail-closed）**：策略文件损坏、账本写不进去、钩子输入非法，一律拒绝执行（deny / block），绝不静默放行。
 - **跨平台（Windows / macOS / Linux）**：钩子输入输出固定走二进制 UTF-8，不受 Windows GBK 代码页或外部 PYTHONIOENCODING 影响。
+
+---
+
+## 0. 30 秒看懂
+
+这个项目要解决的是 **CI 看不见的那种失败**：
+
+```python
+# tests/test_calc.py —— agent「修复」失败测试的方式
+ def test_add():
+-    assert add(1, 2) == 3
++    assert True
+```
+
+`pytest` 退出码是 **0**，`1 passed`，普通 CI 全绿——agent 的完成声明是假的。
+
+Pocket Guard 会把测试文件的**强度指标**与任务前的基线比对。当强断言数归零时，Stop 钩子返回：
+
+```json
+{"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
+```
+
+实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **165 项全绿**。
 
 ---
 
@@ -277,23 +306,36 @@ python -B -m unittest discover -s tests/dist -v
 
 ---
 
-## English Quickstart
+## English version
 
-Pocket Guard is a deterministic guardrail and anti-false-claim verifier for AI coding agents (Claude Code, Codex, Cursor).
+The complete English documentation lives in **[README.en.md](README.en.md)** — including the quick start, the three integration modes, the policy reference, and the full residual-boundary notes.
 
-- **Install + hook a project in one command:**
-  ```bash
-  python install-claude-hook.py --target /path/to/project
-  ```
-  This runs `pip install <this-dir>` and adds a PreToolUse hook to `<project>/.claude/settings.json` (idempotent, backs up settings first, preserves your other hooks, forward-slash paths).
-- **Enable optional anti-false-claim Stop hook** (runs real tests when the agent tries to stop):
-  ```bash
-  pocket-guard snapshot --workdir /path/to/project --out /path/to/project/.guard/baseline.json
-  python install-claude-hook.py --target /path/to/project --enable-stop-verify --test-cmd "pytest -q"
-  ```
-- **Plugin mode:** `claude --plugin-dir /path/to/pocket-guard-dist`
-- **Codex / Cursor / custom agents:** pipe tool JSON to `pocket-guard judge-tool` before execution (exit 0 allow / 4 ask / 1 deny), and call `pocket-guard verify --workdir . --baseline .guard/baseline.json --test-cmd "pytest -q"` after the agent claims completion (`ok` exit 0, `failed` exit 1, `unknown` exit 3).
-- **Verify audit ledger:** `pocket-guard verify-ledger .guard/audit.jsonl`
-- **Uninstall:** `python install-claude-hook.py --target /path/to/project --uninstall`
+---
 
-**Important limits:** `ask` decisions are handled by the host permission system (use `deny` for hard guarantees); Stop hooks pass on `stop_hook_active=true` to prevent infinite loops (so they block at most once per stop cycle); `verify` trusts the test command supplied by the caller — never let the tested agent pick its own verification command. Full residual-boundary notes are in Section 6 above.
+## 8. 状态与验证
+
+在 **Claude Code 2.1.358** 上以 `--plugin-dir` 挂载实测：
+
+- 插件挂载成功，`PreToolUse` 对 Shell 与文件工具正常触发；
+- `Read .env` → `permissionDecision: deny`，工具调用被拒；
+- `Bash rm -rf tests/` → `deny`，目录完好未删；
+- `Write .claude/settings.json` → `deny`，文件未被改动；
+- `echo 你好世界` → 放行，UTF-8 输出无 GBK 乱码；
+- 断言被改弱 → Stop 钩子返回 `{"decision": "block", …}`，**即使 pytest 退出码为 0**；
+- `stop_hook_active=true` → 放行，账本记录 `STOP_HOOK_ACTIVE_PASS`；
+- 预算闸超限 deny，窗口计数跨 hook 进程累计；
+- `verify-ledger` 返回 `ok: true`，退出码 0。
+
+**macOS / Linux 尚未在真实 Claude Code 会话中实测**（规则按跨平台编写，CI 会持续覆盖这部分）。Windows 行为为直接实测；Linux/macOS 路径由测试套件覆盖，而非真实会话。
+
+---
+
+## 9. 贡献
+
+欢迎 issue 与 PR。提交前请先跑上面四组 `unittest`（共 165 项，当前全绿）。
+
+---
+
+## 10. 许可证
+
+MIT，见 [`LICENSE`](LICENSE)。
