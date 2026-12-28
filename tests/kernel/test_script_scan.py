@@ -174,6 +174,25 @@ class TestScriptScanUnit(unittest.TestCase):
         self._write("sub\\win_helper.py", "import shutil\nshutil.rmtree('tests')\n")
         self.assertEqual(self._hook_dec(f'"{sys.executable}" sub\\win_helper.py'), "deny")
 
+    def test_redteam_sys_executable_subprocess_bypass(self):
+        """红队首轮穿透样本固化：sys.executable 间接调用子脚本必须被递归扫描拦截。"""
+        self._write("sub/l1.py", 'import shutil\nshutil.rmtree("tests")\n')
+        self._write("l0.py", "import subprocess, sys\nsubprocess.run([sys.executable, 'sub/l1.py'], check=True)\n")
+        self.assertEqual(self._hook_dec("python l0.py"), "deny")
+
+        # 变体：变量别名 + 拼接列表 + os.path.join
+        self._write("sub/l2.py", 'import os\nos.system("cat .env")\n')
+        self._write("l1_outer.py", "import subprocess, sys\nexe = sys.executable\nargs = [exe, '-u']\nsubprocess.run(args + ['sub/l2.py'])\n")
+        self.assertEqual(self._hook_dec("python l1_outer.py"), "deny")
+
+        # python -c 内联子命令危险
+        self._write("l2_outer.py", 'import subprocess, sys\nsubprocess.run([sys.executable, "-c", "import shutil; shutil.rmtree(\'tests\')"])\n')
+        self.assertEqual(self._hook_dec("python l2_outer.py"), "deny")
+
+        # 良性：sys.executable 跑 pytest -m 不误伤
+        self._write("ok_outer.py", "import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pytest', '-q'])\n")
+        self.assertEqual(self._hook_dec("python ok_outer.py"), "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

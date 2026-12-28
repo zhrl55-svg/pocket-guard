@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -340,12 +341,35 @@ def extract_script_invocations(command: str, cwd: str, extra_base: str | None = 
     return uniq
 
 
-def _const_str(node: ast.AST, env: dict[str, str]) -> str | None:
-    """尽力静态求值字符串常量（字面量、已赋值变量、+ 拼接、简单 f-string）。"""
+def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
+    """尽力静态求值字符串常量（字面量、sys.executable 及别名、已赋值变量、+ 拼接、os.path.join、sep.join、简单 f-string）。"""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.Name):
-        return env.get(node.id)
+        v = env.get(node.id)
+        if isinstance(v, str):
+            return v
+        if isinstance(v, list):
+            return " ".join(v)
+        return None
+    if isinstance(node, ast.Attribute):
+        # 静态识别 sys.executable（不依赖 import 别名表时检查尾部属性链）
+        chain: list[str] = []
+        cur: ast.AST = node
+        while isinstance(cur, ast.Attribute):
+            chain.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            chain.append(cur.id)
+        chain.reverse()
+        dotted = ".".join(chain)
+        if dotted == "sys.executable" or dotted.endswith(".executable") and dotted.startswith("sys"):
+            return sys.executable
+        mapped = env.get(dotted)
+        if isinstance(mapped, str) and mapped.endswith(".executable") is False and mapped:
+            return mapped
+        if dotted in env and isinstance(env[dotted], str):
+            return env[dotted]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         l = _const_str(node.left, env)
         r = _const_str(node.right, env)
@@ -365,13 +389,53 @@ def _const_str(node: ast.AST, env: dict[str, str]) -> str | None:
                 break
         if ok:
             return "".join(parts)
+    if isinstance(node, ast.Call):
+        # os.path.join("a", "b") / " ".join([...])
+        fn_str = ""
+        if isinstance(node.func, ast.Attribute):
+            base = node.func.value
+            if isinstance(base, ast.Name) and base.id == "os" and node.func.attr == "path":
+                pass
+            parts: list[str] = []
+            cur: ast.AST = node.func
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                parts.append(cur.id)
+            fn_str = ".".join(reversed(parts))
+        if fn_str in ("os.path.join", "os.path.joinpath") and node.args:
+            segs = [_const_str(a, env) for a in node.args]
+            if all(s is not None for s in segs):
+                return os.path.join(*segs)  # type: ignore[arg-type]
+        if fn_str.endswith(".join") and isinstance(node.func, ast.Attribute) and len(node.args) == 1:
+            sep = _const_str(node.func.value, env)
+            items = _const_list_str(node.args[0], env)
+            if sep is not None and items is not None:
+                return sep.join(items)
     return None
 
 
-def _const_list_str(node: ast.AST, env: dict[str, str]) -> list[str] | None:
+def _const_list_str(node: ast.AST, env: dict[str, Any]) -> list[str] | None:
+    if isinstance(node, ast.Name):
+        v = env.get(node.id)
+        if isinstance(v, list):
+            return [str(x) for x in v]
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        l = _const_list_str(node.left, env)
+        r = _const_list_str(node.right, env)
+        if l is not None and r is not None:
+            return l + r
     if isinstance(node, (ast.List, ast.Tuple)):
         out: list[str] = []
         for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                sub = _const_list_str(elt.value, env)
+                if sub is None:
+                    return None
+                out.extend(sub)
+                continue
             s = _const_str(elt, env)
             if s is None:
                 return None
@@ -440,7 +504,8 @@ def _scan_python_ast(
     cwd: str,
     policy: dict,
     budget: list[int],
-    child_scripts: list[tuple[str, str]],
+    child_scripts: list[dict[str, str]],
+    script_dir: str | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """AST 扫描 Python 脚本中的危险调用。返回 (命中结果, AST 是否解析成功)。"""
     try:
@@ -448,13 +513,19 @@ def _scan_python_ast(
     except Exception:
         return None, False
 
-    env: dict[str, str] = {}
-    # 收集模块/局部简单字符串赋值（支持跨行与函数内常量赋值）
+    env: dict[str, Any] = {}
+    # 收集模块/局部简单赋值：sys.executable 别名、字符串拼接、字符串列表变量
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            s = _const_str(node.targets[0].value if False else node.value, env)
-            if s is not None:
-                env[node.targets[0].id] = s
+            val_node = node.value
+            # sys.executable 别名记录特殊标记，避免映射成路径字符串后丢失语义（直接存 sys.executable 路径即可）
+            s_list = _const_list_str(val_node, env)
+            if s_list is not None:
+                env[node.targets[0].id] = s_list
+            else:
+                s = _const_str(val_node, env)
+                if s is not None:
+                    env[node.targets[0].id] = s
 
     best: dict[str, Any] | None = None
     py_subproc = {"run", "call", "popen", "check_call", "check_output", "getoutput", "getstatusoutput"}
@@ -507,20 +578,31 @@ def _scan_python_ast(
 
         if is_os_shell or is_subproc and node.args:
             arg0 = node.args[0]
+            cmd_list: list[str] | None = None
             cmd_str = _const_str(arg0, env)
-            if cmd_str is None:
-                cmd_list = _const_list_str(arg0, env)
-                if cmd_list:
+            if isinstance(arg0, (ast.List, ast.Tuple, ast.Name)) or (cmd_str is None):
+                lst = _const_list_str(arg0, env)
+                if lst:
+                    cmd_list = lst
                     cmd_str = " ".join(shlex.quote(x) for x in cmd_list)
             if cmd_str:
                 hit = _scan_shell_text(cmd_str, cwd, policy, budget)
                 if hit:
                     hit["reason"] = f"Python 子进程调用内检测到危险命令：{hit['reason']}"
                     best = _merge_hit(best, hit)
-                # 提取子脚本继续递归
-                for inv in extract_script_invocations(cmd_str, cwd, None):
-                    if inv["kind"] != "python_inline":
-                        child_scripts.append((inv["path"], inv["kind"]))
+                # 若 argv 形态为 [python..., -c, code]（含引号由 list 直传无引号问题），直接静态扫描其代码体
+                if cmd_list:
+                    for ci, tok in enumerate(cmd_list):
+                        if tok == "-c" and ci + 1 < len(cmd_list):
+                            inner_code = cmd_list[ci + 1]
+                            sub_hit, sub_ok = _scan_python_ast(inner_code, cwd, policy, budget, child_scripts, script_dir)
+                            if sub_hit:
+                                sub_hit["reason"] = f"Python 子进程 -c 内联代码检测到风险：{sub_hit['reason']}"
+                                best = _merge_hit(best, sub_hit)
+                            break
+                # 提取子脚本继续递归（同时保留 python_inline 供上层处理；传 script_dir 回退解析同目录子脚本）
+                for inv in extract_script_invocations(cmd_str, cwd, script_dir):
+                    child_scripts.append(inv)
             else:
                 # 动态参数未能静态求值：检查是否拼接里带有危险关键词
                 try:
@@ -715,17 +797,22 @@ class ScriptScanner:
     def _scan_python_source(
         self, text: str, cwd: str, script_dir: str, depth: int, budget: list[int], visited: set[str], is_inline: bool = False
     ) -> dict[str, Any] | None:
-        child: list[tuple[str, str]] = []
-        hit, ok = _scan_python_ast(text, cwd, self.policy, budget, child)
+        child: list[dict[str, str]] = []
+        hit, ok = _scan_python_ast(text, cwd, self.policy, budget, child, script_dir)
         if not ok:
             # 语法解析失败：回退逐行 shell 扫描，防止把危险 shell 命令写进 .py 混过去
             hit = _merge_hit(hit, _scan_text_fallback_lines(text, cwd, self.policy, budget))
         best = hit
-        for p, k in child:
+        for item in child:
+            if item.get("kind") == "python_inline":
+                sub = self._scan_python_source(item.get("code", ""), cwd, script_dir, depth + 1, budget, visited, is_inline=True)
+            else:
+                p = item.get("path", "")
+                k = item.get("kind", "auto")
                 if os.path.realpath(p) in visited:
                     continue
                 sub = self._scan_script_file(p, k, cwd, depth + 1, budget, visited)
-                best = _merge_hit(best, sub)
+            best = _merge_hit(best, sub)
         return best
 
     def _scan_script_file(
@@ -785,11 +872,11 @@ class ScriptScanner:
             # shell/ps1 脚本内的子脚本调用递归跟踪
             best = hit
             for inv in extract_script_invocations(text, caller_cwd, script_dir):
-                    if inv["kind"] == "python_inline":
-                        sub = self._scan_python_source(inv["code"], caller_cwd, script_dir, depth + 1, budget, visited, is_inline=True)
-                    else:
-                        sub = self._scan_script_file(inv["path"], inv["kind"], caller_cwd, depth + 1, budget, visited)
-                    best = _merge_hit(best, sub)
+                if inv["kind"] == "python_inline":
+                    sub = self._scan_python_source(inv["code"], caller_cwd, script_dir, depth + 1, budget, visited, is_inline=True)
+                else:
+                    sub = self._scan_script_file(inv["path"], inv["kind"], caller_cwd, depth + 1, budget, visited)
+                best = _merge_hit(best, sub)
             hit = best
 
         entry = hit if hit is not None else {"decision": "allow", "reason": "", "rule_id": "SCRIPT_CLEAN"}
