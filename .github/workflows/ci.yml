@@ -51,7 +51,20 @@ jobs:
       - name: Build wheel
         run: |
           python -m pip install --upgrade pip build
-          python -m build --wheel
+          python -m build --wheel --no-isolation
+      - name: Verify wheel contents
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          whl = glob.glob("dist/*.whl")[0]
+          names = zipfile.ZipFile(whl).namelist()
+          assert any(n.endswith("guard/data/guard-policy.default.json") for n in names), "wheel 缺少默认策略"
+          meta = [n for n in names if n.endswith("METADATA")][0]
+          text = zipfile.ZipFile(whl).read(meta).decode("utf-8")
+          assert "License: MIT" in text, "wheel 元数据缺少 MIT 许可证"
+          assert any(n.endswith("licenses/LICENSE") for n in names), "wheel 未包含 LICENSE"
+          print("wheel 校验通过:", whl)
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: pocket-guard-wheel
