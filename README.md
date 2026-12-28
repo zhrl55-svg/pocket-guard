@@ -355,7 +355,7 @@ The complete English documentation lives in **[README.en.md](README.en.md)** —
 
 ## 9. 贡献
 
-欢迎 issue 与 PR。提交前请先跑上面四组 `unittest`（共 205 项，当前全绿）。
+欢迎 issue 与 PR。开发环境、wheel 构建与红队测试说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交前请先跑上面四组 `unittest`（共 205 项，当前全绿）。
 
 ---
 
