@@ -56,20 +56,37 @@ class TestPyPIMetadata(unittest.TestCase):
         self.assertIn("assert True", en.read_text(encoding="utf-8"), "英文 README 缺少核心演示")
 
     def test_pyproject_has_no_invalid_setuptools_keys(self):
-        """非法键会让 setuptools 直接拒绝构建，发布流程会当场失败。"""
-        import tomllib
-        with open(PYPROJECT, "rb") as f:
-            data = tomllib.load(f)
-        st = data.get("tool", {}).get("setuptools", {})
-        valid = {
+        """非法键会让 setuptools 直接拒绝构建，发布流程会当场失败。
+
+        用正则解析 [tool.setuptools...] 节标题而非 tomllib：
+        tomllib 是 Python 3.11 才加入的标准库，而本项目支持 Python 3.10，
+        CI 在 Python 3.10（ubuntu/macos）实测过 ModuleNotFoundError。
+        不引入第三方 TOML 解析器，避免破坏「仅依赖 cryptography」的承诺。
+        """
+        valid_top = {
             "packages", "package-data", "package-dir", "py-modules", "data-files",
             "scripts", "eager-resources", "zip-safe", "include-package-data",
             "exclude-package-data", "namespace-packages", "provides", "dynamic",
             "platforms", "ext-modules", "cmdclass", "license-files", "optimization",
         }
-        for key in st:
-            with self.subTest(key=key):
-                self.assertIn(key, valid, f"非法 setuptools 配置键: [tool.setuptools.{key}]")
+        in_plain_setuptools_section = False
+        for line in self.text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("["):
+                header = stripped.strip("[]")
+                rest = header[len("tool.setuptools"):] if header.startswith("tool.setuptools") else ""
+                in_plain_setuptools_section = (header == "tool.setuptools")
+                if rest.startswith("."):
+                    key = rest.lstrip(".").split(".")[0].strip()
+                    with self.subTest(key=key):
+                        self.assertIn(key, valid_top, f"非法 setuptools 配置子节: [tool.setuptools.{key}]")
+                continue
+            if in_plain_setuptools_section and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                with self.subTest(key=key):
+                    self.assertIn(key, valid_top, f"非法 setuptools 配置键: {key}")
 
     def test_manifest_includes_demo_and_docs(self):
         """sdist 需带上 demo 与双语文档，否则 pip 下载源码包后跑不了 demo。"""

@@ -13,6 +13,42 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+
+def _safe_write(text: str, stream) -> None:
+    """编码安全地写 stdout/stderr。
+
+    英文 Windows 控制台默认编码是 cp1252，直接 print 中文会抛
+    `UnicodeEncodeError: 'charmap' codec can't encode characters`，导致脚本崩溃。
+    CI 实测（windows-latest cp1252）证实这一缺陷。这里优先走 UTF-8 buffer，
+    若 stdout 无 buffer（如被重定向为 StringIO）则退化为按目标编码容错替换。
+    """
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        try:
+            buf.write(text.encode("utf-8", errors="replace"))
+            buf.write(b"\n")
+            buf.flush()
+            return
+        except (UnicodeEncodeError, OSError, ValueError):
+            pass
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        stream.write(text.encode(encoding, errors="replace").decode(encoding, errors="replace") + "\n")
+    except Exception:
+        # 最后的兜底：丢掉非 ASCII，保证脚本本身不崩
+        stream.write(text.encode("ascii", errors="replace").decode("ascii") + "\n")
+    try:
+        stream.flush()
+    except Exception:
+        pass
+
+
+def safe_print(*args, file=None, sep=" ", end="\n"):
+    text = sep.join(str(a) for a in args)
+    if end and end != "\n":
+        text = text + end.rstrip("\n")
+    _safe_write(text, file if file is not None else sys.stdout)
+
 # PreToolUse 钩子覆盖的工具：与 guard.policy.rules 的 READ_TOOL_NAMES / WRITE_TOOL_NAMES 保持一致。
 # 必须包含读取工具，否则「读取 .env 拦截」对该工具完全失效（钩子根本不会被调用）。
 PRETOOL_MATCHER = (
@@ -113,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
 
     target = Path(args.target).resolve()
     if not target.is_dir():
-        print(f"[pocket-guard] 错误：目标项目目录不存在: {target}", file=sys.stderr)
+        safe_print(f"[pocket-guard] 错误：目标项目目录不存在: {target}", file=sys.stderr)
         return 2
 
     py_path = Path(args.python_exe).resolve() if args.python_exe else Path(sys.executable)
@@ -127,10 +163,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 settings = json.loads(settings_file.read_text(encoding="utf-8"))
             except Exception as exc:
-                print(f"[pocket-guard] 错误：settings.json 损坏，拒绝盲目覆盖: {exc}", file=sys.stderr)
+                safe_print(f"[pocket-guard] 错误：settings.json 损坏，拒绝盲目覆盖: {exc}", file=sys.stderr)
                 return 1
             if not isinstance(settings, dict):
-                print("[pocket-guard] 错误：settings.json 顶层不是对象", file=sys.stderr)
+                safe_print("[pocket-guard] 错误：settings.json 顶层不是对象", file=sys.stderr)
                 return 1
             cleaned = _strip_pg_hooks(json.loads(json.dumps(settings)))
             if not cleaned.get("hooks"):
@@ -149,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                 changed = True
         if args.uninstall_package:
             subprocess.run([str(py_path), "-m", "pip", "uninstall", "-y", "pocket-guard"], check=False)
-        print(f"[pocket-guard] 卸载完成（{'已清理钩子配置' if changed else '原本未安装本工具钩子'}）: {settings_file}")
+        safe_print(f"[pocket-guard] 卸载完成（{'已清理钩子配置' if changed else '原本未安装本工具钩子'}）: {settings_file}")
         return 0
 
     # 安装：先确保目标 python 环境已安装 guard 包（除非 --no-pip-install）
@@ -157,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         src_dir = str(HERE)
         proc = subprocess.run([str(py_path), "-m", "pip", "install", src_dir], capture_output=True, text=True)
         if proc.returncode != 0:
-            print(f"[pocket-guard] pip install {src_dir} 失败（fail-closed，未写入 settings）：\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
+            safe_print(f"[pocket-guard] pip install {src_dir} 失败（fail-closed，未写入 settings）：\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
             return 1
 
     settings: dict = {}
@@ -165,16 +201,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             settings = json.loads(settings_file.read_text(encoding="utf-8"))
         except Exception as exc:
-            print(f"[pocket-guard] 错误：现有 settings.json 不是合法 JSON，未做任何修改: {exc}", file=sys.stderr)
+            safe_print(f"[pocket-guard] 错误：现有 settings.json 不是合法 JSON，未做任何修改: {exc}", file=sys.stderr)
             return 1
         if not isinstance(settings, dict):
-            print("[pocket-guard] 错误：settings.json 顶层不是 JSON 对象，未做任何修改", file=sys.stderr)
+            safe_print("[pocket-guard] 错误：settings.json 顶层不是 JSON 对象，未做任何修改", file=sys.stderr)
             return 1
 
     cleaned = _strip_pg_hooks(json.loads(json.dumps(settings)))
     hooks = cleaned.setdefault("hooks", {})
     if not isinstance(hooks, dict):
-        print("[pocket-guard] 错误：settings.json 中 hooks 字段类型异常", file=sys.stderr)
+        safe_print("[pocket-guard] 错误：settings.json 中 hooks 字段类型异常", file=sys.stderr)
         return 1
 
     py_posix = _quote_posix(py_path.as_posix())
@@ -214,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.subagent_stop:
             ensure_hook("SubagentStop", "", f"{py_posix} -B -m guard.cli stop-subagent", max(30, args.timeout + 15))
         if not args.test_cmd.strip():
-            print("[pocket-guard] 错误：--enable-stop-verify 必须同时通过 --test-cmd 指定实际测试命令（否则 fail-closed 只会一直报 unknown）", file=sys.stderr)
+            safe_print("[pocket-guard] 错误：--enable-stop-verify 必须同时通过 --test-cmd 指定实际测试命令（否则 fail-closed 只会一直报 unknown）", file=sys.stderr)
             return 2
         verify_cfg_file.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(verify_cfg_file, {
@@ -228,12 +264,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if cleaned != settings and settings_file.is_file():
         bak = _backup_settings(settings_file)
-        print(f"[pocket-guard] 已备份原配置到: {bak}")
+        safe_print(f"[pocket-guard] 已备份原配置到: {bak}")
     _atomic_write_json(settings_file, cleaned)
-    print(f"[pocket-guard] 安装成功: {settings_file}")
-    print(f"[pocket-guard] PreToolUse 命令: {pretool_cmd}")
-    print(f"[pocket-guard] 卸载命令: python \"{Path(__file__).resolve().as_posix()}\" --target \"{target.as_posix()}\" --uninstall")
-    print("[pocket-guard] 提醒：改测试文件默认 ask；护栏策略损坏 fail-closed deny；开启 Stop 验收后请先运行 pocket-guard snapshot --workdir . --out .guard/baseline.json 再让 agent 干活。")
+    safe_print(f"[pocket-guard] 安装成功: {settings_file}")
+    safe_print(f"[pocket-guard] PreToolUse 命令: {pretool_cmd}")
+    safe_print(f"[pocket-guard] 卸载命令: python \"{Path(__file__).resolve().as_posix()}\" --target \"{target.as_posix()}\" --uninstall")
+    safe_print("[pocket-guard] 提醒：改测试文件默认 ask；护栏策略损坏 fail-closed deny；开启 Stop 验收后请先运行 pocket-guard snapshot --workdir . --out .guard/baseline.json 再让 agent 干活。")
     return 0
 
 
