@@ -368,3 +368,10 @@ Verified on **Claude Code 2.1.358** (`--settings` with `--setting-sources ""` to
 
 ---
 
+## Contributing
+
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and run the four `unittest` suites above before opening a PR — 281 tests, all green.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
