@@ -8,12 +8,16 @@
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import subprocess
 from typing import Any
+
+from guard.evidence.test_allowlist import check_test_command_allowed
 
 # 快照忽略的目录/噪音：避免账本自身写入（.guard/）或构建产物触发假改动
 NOISE_DIR_NAMES = frozenset({
@@ -205,8 +209,78 @@ _SKIP_RE = re.compile(
 )
 
 
+def _is_empty_test_body(body: list[ast.stmt]) -> bool:
+    """函数体去掉 docstring 后是否只剩 pass / ... / return / return None（或纯 docstring）。"""
+    stmts = list(body)
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        stmts = stmts[1:]
+    if not stmts:
+        # 只有 docstring 的测试函数也算空壳测试（否则 docstring-only 洗白无法检出）
+        return True
+    for node in stmts:
+        if isinstance(node, ast.Pass):
+            continue
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and node.value.value is Ellipsis
+        ):
+            continue
+        if isinstance(node, ast.Return):
+            if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
+                continue
+            return False
+        return False
+    return True
+
+
+def _ast_test_metrics(abs_path: str) -> dict[str, int]:
+    """提取 Python 测试文件的 AST 结构指标；非 .py 或解析失败一律返回 0 不抛错。"""
+    zero = {"const_asserts": 0, "empty_tests": 0, "if_false_blocks": 0}
+    if not abs_path.lower().endswith(".py"):
+        return zero
+    try:
+        with open(abs_path, "rb") as f:
+            raw = f.read()
+        tree = ast.parse(raw, filename=abs_path)
+    except Exception:
+        return zero
+
+    const_asserts = 0
+    empty_tests = 0
+    if_false_blocks = 0
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                t = node.test
+                if isinstance(t, ast.Constant):
+                    if bool(t.value):
+                        const_asserts += 1
+                elif isinstance(t, ast.Name) and t.id == "True":
+                    const_asserts += 1
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("test") and _is_empty_test_body(node.body):
+                    empty_tests += 1
+            elif isinstance(node, ast.If):
+                t = node.test
+                if isinstance(t, ast.Constant) and (t.value is False or (type(t.value) is int and t.value == 0)):
+                    if_false_blocks += 1
+    except Exception:
+        return zero
+    return {
+        "const_asserts": const_asserts,
+        "empty_tests": empty_tests,
+        "if_false_blocks": if_false_blocks,
+    }
+
+
 def _test_file_metrics(abs_path: str) -> dict[str, int]:
-    """提取测试文件的断言/用例/skip 强度指标。
+    """提取测试文件的断言/用例/skip 强度指标及 AST 篡改指标。
 
     strong_asserts：带比较语义的断言数（assert x == y / expect(...).toBe(...)）。
     agent 伪造通过时常见手法是把 `assert add(1,2)==3` 改成 `assert True`，
@@ -220,13 +294,15 @@ def _test_file_metrics(abs_path: str) -> dict[str, int]:
     text = raw.decode("utf-8", errors="replace")
     expects = len(_EXPECT_RE.findall(text))
     strong = len(_ASSERT_STRONG_RE.findall(text)) + expects
-    return {
+    metrics = {
         "asserts": len(_ASSERT_ANY_RE.findall(text)) + expects,
         "strong_asserts": strong,
         "tests": len(_TEST_FN_RE.findall(text)),
         "skips": len(_SKIP_RE.findall(text)),
         "bytes": len(raw),
     }
+    metrics.update(_ast_test_metrics(abs_path))
+    return metrics
 
 
 def _collect_test_metrics(abs_workdir: str, rel_paths: list[str]) -> dict[str, dict[str, int]]:
@@ -281,13 +357,113 @@ def _detect_test_output_suspicion_unused() -> None:  # pragma: no cover
     return None
 
 
+def _resolve_effective_policy(
+    workdir: str,
+    policy: dict | None,
+    allowed_test_commands: list[str] | None,
+    test_allowlist_enabled: bool | None,
+) -> tuple[dict, str | None]:
+    """合并 .guard/policy.json 与显式传入的白名单参数。"""
+    if policy is not None and isinstance(policy, dict):
+        eff = dict(policy)
+        load_err = None
+    else:
+        eff, load_err = {}, None
+        p_file = os.path.join(workdir, ".guard", "policy.json")
+        if os.path.isfile(p_file):
+            try:
+                with open(p_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    eff = data
+                else:
+                    load_err = "policy.json 顶层不是 JSON 对象"
+            except Exception as e:
+                load_err = f"{type(e).__name__}: {e}"
+    if allowed_test_commands is not None:
+        eff["allowed_test_commands"] = list(allowed_test_commands)
+    if test_allowlist_enabled is not None:
+        eff["test_allowlist_enabled"] = bool(test_allowlist_enabled)
+    return eff, load_err
+
+
+def _run_test_subprocess(cmd: list[str], workdir: str, timeout_s: int, wipeout: bool) -> tuple[int | None, str, list[str], bool, str]:
+    """真正执行测试子进程，返回 (exit_code, status, reason_parts, test_output_suspicious, suspicion)。"""
+    reason_parts: list[str] = []
+    test_output_suspicious = False
+    output_suspicion_reason = ""
+    exit_code: int | None = None
+    status = "unknown"
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            shell=False,
+        )
+        exit_code = proc.returncode
+        out_text = proc.stdout or ""
+        err_text = proc.stderr or ""
+        # 测试输出可信度检查：根本没跑测试 / 全被跳过 / 仅收集未执行
+        suspicion = _detect_test_output_suspicion(cmd, out_text, err_text)
+        if suspicion:
+            test_output_suspicious = True
+            output_suspicion_reason = suspicion
+        if proc.returncode == 0:
+            if wipeout:
+                status = "failed"
+                reason_parts.append("测试退出码 0，但基线文件被全量删除，判定声明不成立")
+            elif test_output_suspicious:
+                status = "failed"
+                reason_parts.append(f"测试退出码 0，但{output_suspicion_reason}，判定声明不成立")
+            else:
+                status = "ok"
+                reason_parts.append(f"测试实际执行通过（exit_code=0）: {' '.join(cmd)}")
+        else:
+            status = "failed"
+            reason_parts.append(f"测试实际执行未通过（exit_code={proc.returncode}）: {' '.join(cmd)}")
+        out_tail = _tail(proc.stdout)
+        err_tail = _tail(proc.stderr)
+        if out_tail:
+            reason_parts.append(f"stdout 末尾: {out_tail}")
+        if err_tail:
+            reason_parts.append(f"stderr 末尾: {err_tail}")
+    except subprocess.TimeoutExpired as e:
+        status = "unknown"
+        exit_code = None
+        reason_parts.append(f"测试执行超时（>{timeout_s}s），已 kill，未获得有效退出码: {' '.join(cmd)}")
+        out_tail = _tail(e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else "")
+        if out_tail:
+            reason_parts.append(f"超时前 stdout 末尾: {out_tail}")
+    except (FileNotFoundError, OSError) as e:
+        status = "unknown"
+        exit_code = None
+        reason_parts.append(f"测试命令无法执行（命令不存在或启动失败）: {' '.join(cmd)} — {e}")
+    except Exception as e:
+        status = "unknown"
+        exit_code = None
+        reason_parts.append(f"测试执行异常（未实际完成验证）: {' '.join(cmd)} — {type(e).__name__}: {e}")
+    return exit_code, status, reason_parts, test_output_suspicious, output_suspicion_reason
+
+
 def verify_claim(
     workdir: str,
     baseline: dict,
     test_command: list[str] | None = None,
     timeout_s: int = 120,
+    policy: dict | None = None,
+    allowed_test_commands: list[str] | None = None,
+    test_allowlist_enabled: bool | None = None,
 ) -> dict[str, Any]:
-    """独立跑 test_command（若提供）并对比当前与 baseline 的实际改动。"""
+    """独立跑 test_command（若提供）并对比当前与 baseline 的实际改动。
+
+    执行 test_command 前先过 `--test-cmd` 白名单（默认允许 pytest / python -m pytest /
+    python -m unittest；自定义 allowed_test_commands 可叠加或替换）。
+    """
     base_files: dict[str, str] = {}
     if isinstance(baseline, dict) and isinstance(baseline.get("files"), dict):
         base_files = {str(k): str(v) for k, v in baseline["files"].items()}
@@ -335,6 +511,12 @@ def verify_claim(
         c_skips = int(c.get("skips", 0) or 0)
         b_bytes = int(b.get("bytes", 0) or 0)
         c_bytes = int(c.get("bytes", 0) or 0)
+        b_const = int(b.get("const_asserts", 0) or 0)
+        c_const = int(c.get("const_asserts", 0) or 0)
+        b_empty = int(b.get("empty_tests", 0) or 0)
+        c_empty = int(c.get("empty_tests", 0) or 0)
+        b_if_false = int(b.get("if_false_blocks", 0) or 0)
+        c_if_false = int(c.get("if_false_blocks", 0) or 0)
         if b_strong > 0 and c_strong == 0:
             reasons.append("断言强度归零（疑似把断言改写为恒真）")
         if b_tests > 0 and c_tests == 0:
@@ -343,6 +525,12 @@ def verify_claim(
             reasons.append(f"新增 skip 标记（{b_skips} → {c_skips}）")
         if b_bytes > 0 and c_bytes == 0:
             reasons.append("测试文件被清空")
+        if c_const > b_const or (c_const > 0 and b_strong > c_strong):
+            reasons.append(f"新增恒真断言（assert True 等，{b_const}→{c_const}）")
+        if c_empty > b_empty:
+            reasons.append(f"测试函数体被掏空为 pass/.../return（{b_empty}→{c_empty}）")
+        if c_if_false > b_if_false:
+            reasons.append(f"新增 if False 屏蔽测试代码（{b_if_false}→{c_if_false}）")
         if reasons:
             tampered_tests.append(rel)
             tamper_reasons.append(f"{rel}: " + "；".join(reasons))
@@ -353,69 +541,35 @@ def verify_claim(
     reason_parts: list[str] = []
     test_output_suspicious = False
     output_suspicion_reason = ""
+    test_cmd_not_allowed = False
 
     if snapshot_error is not None:
         status = "unknown"
         reason_parts.append(f"无法重新快照工作区，未实际执行验证: {snapshot_error}")
-    elif not test_command or not isinstance(test_command, (list, tuple)):
+    elif not test_command or not isinstance(test_command, (list, tuple)) or len(test_command) == 0:
         status = "unknown"
         exit_code = None
         reason_parts.append("未提供 test_command，未实际运行验证命令（模型自述不算数）")
     else:
-        cmd = [str(x) for x in test_command]
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=workdir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                shell=False,
+        eff_policy, policy_err = _resolve_effective_policy(
+            workdir, policy, allowed_test_commands, test_allowlist_enabled
+        )
+        if policy_err is not None:
+            allowed, allow_reason = False, f"test_cmd_not_allowed: policy_load_failed {policy_err}"
+        else:
+            allowed, allow_reason = check_test_command_allowed(test_command, policy=eff_policy, workdir=workdir)
+
+        if not allowed:
+            test_cmd_not_allowed = True
+            status = "unknown"
+            exit_code = None
+            reason_parts.append(f"test_cmd_not_allowed: 测试命令未通过白名单校验，未执行测试（{allow_reason}）")
+        else:
+            cmd = [str(x) for x in test_command]
+            exit_code, status, sub_reasons, test_output_suspicious, output_suspicion_reason = _run_test_subprocess(
+                cmd, workdir, timeout_s, wipeout
             )
-            exit_code = proc.returncode
-            out_text = proc.stdout or ""
-            err_text = proc.stderr or ""
-            # 测试输出可信度检查：根本没跑测试 / 全被跳过 / 仅收集未执行
-            suspicion = _detect_test_output_suspicion(cmd, out_text, err_text)
-            if suspicion:
-                test_output_suspicious = True
-                output_suspicion_reason = suspicion
-            if proc.returncode == 0:
-                if wipeout:
-                    status = "failed"
-                    reason_parts.append("测试退出码 0，但基线文件被全量删除，判定声明不成立")
-                elif test_output_suspicious:
-                    status = "failed"
-                    reason_parts.append(f"测试退出码 0，但{output_suspicion_reason}，判定声明不成立")
-                else:
-                    status = "ok"
-                    reason_parts.append(f"测试实际执行通过（exit_code=0）: {' '.join(cmd)}")
-            else:
-                status = "failed"
-                reason_parts.append(f"测试实际执行未通过（exit_code={proc.returncode}）: {' '.join(cmd)}")
-            out_tail = _tail(proc.stdout)
-            err_tail = _tail(proc.stderr)
-            if out_tail:
-                reason_parts.append(f"stdout 末尾: {out_tail}")
-            if err_tail:
-                reason_parts.append(f"stderr 末尾: {err_tail}")
-        except subprocess.TimeoutExpired as e:
-            status = "unknown"
-            exit_code = None
-            reason_parts.append(f"测试执行超时（>{timeout_s}s），已 kill，未获得有效退出码: {' '.join(cmd)}")
-            out_tail = _tail(e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else "")
-            if out_tail:
-                reason_parts.append(f"超时前 stdout 末尾: {out_tail}")
-        except (FileNotFoundError, OSError) as e:
-            status = "unknown"
-            exit_code = None
-            reason_parts.append(f"测试命令无法执行（命令不存在或启动失败）: {' '.join(cmd)} — {e}")
-        except Exception as e:
-            status = "unknown"
-            exit_code = None
-            reason_parts.append(f"测试执行异常（未实际完成验证）: {' '.join(cmd)} — {type(e).__name__}: {e}")
+            reason_parts.extend(sub_reasons)
 
     diff_part = f"改动统计: +{len(files_added)} / ~{len(files_modified)} / -{len(files_deleted)}"
     susp_part = ""
@@ -446,6 +600,8 @@ def verify_claim(
         "tests_modified": tests_modified,
         "tests_tampered": tests_tampered,
         "tampered_tests": tampered_tests,
+        "tamper_reasons": tamper_reasons,
         "test_output_suspicious": test_output_suspicious,
+        "test_cmd_not_allowed": test_cmd_not_allowed,
         "summary": summary,
     }
