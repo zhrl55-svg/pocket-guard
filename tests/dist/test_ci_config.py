@@ -67,25 +67,21 @@ class TestCIWorkflows(unittest.TestCase):
     def test_readme_test_count_matches_actual_suites(self):
         """README 里宣称的测试数量必须与实际一致，避免宣传数字失真。
 
-        直接解析各测试文件里的用例定义数量（不执行子进程——
-        在 tests/dist 内跑子进程统计会递归调用自身）。
+        用 unittest.TestLoader 在进程内加载各套件并计数（与 unittest 运行时的
+        口径一致）；不用子进程——在 tests/dist 内跑子进程统计会递归调用自身。
         """
-        import ast
+        import importlib.util
+        import unittest
 
-        def count_cases(suite_dir: str) -> int:
-            total = 0
+        total = 0
+        for suite_dir in ("tests/kernel", "tests/evidence", "tests/redteam", "tests/dist"):
             for py in sorted((REPO_ROOT / suite_dir).glob("test_*.py")):
-                try:
-                    tree = ast.parse(py.read_text(encoding="utf-8"))
-                except SyntaxError:
-                    continue
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        if node.name.startswith("test"):
-                            total += 1
-            return total
-
-        total = sum(count_cases(s) for s in ("tests/kernel", "tests/evidence", "tests/redteam", "tests/dist"))
+                mod_name = f"_count_{suite_dir.replace('/', '_')}_{py.stem}"
+                spec = importlib.util.spec_from_file_location(mod_name, py)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                loader = unittest.TestLoader()
+                total += loader.loadTestsFromModule(module).countTestCases()
         self.assertGreater(total, 0, "未能统计到测试数量")
         for name in ("README.md", "README.en.md"):
             with self.subTest(readme=name):

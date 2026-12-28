@@ -45,10 +45,14 @@ Numbers from testing:
 - 44 adversarial payloads (destructive commands, obfuscation wrappers, secret
   exfiltration, test tampering): 13 real bypasses before our fixes, 0 after.
 - Mutation testing: 10/10 mutants killed (score 1.0).
-- 191 tests green across Windows, macOS and Ubuntu in GitHub Actions.
+- 202 tests green across Windows, macOS and Ubuntu in GitHub Actions.
 - Tested live against Claude Code 2.1.358 with --plugin-dir.
 
-Try it in 30 seconds without Claude Code or network access (just Python + pytest):
+Install from PyPI:
+
+    pip install pocket-guard
+
+Or try it in 30 seconds without Claude Code or network access (just Python + pytest):
 
     git clone https://github.com/zhrl55-svg/pocket-guard
     python pocket-guard/demo/demo_false_claim.py
