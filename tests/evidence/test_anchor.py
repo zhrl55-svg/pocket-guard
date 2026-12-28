@@ -59,12 +59,12 @@ class TestAnchorPath(AnchorTestBase):
 
         # 路径规范化：Windows 下大小写不敏感（正/反斜杠/大写等价）；
         # POSIX 文件系统大小写敏感（不同大小写属于不同账本，锚点也应隔离，防不同项目串锚）。
-        alt_sep = ledger.replace("/", "\\")
-        self.assertEqual(
-            anchor_path_for(ledger, explicit_dir),
-            anchor_path_for(alt_sep, explicit_dir),
-        )
         if os.name == "nt":
+            alt_sep = ledger.replace("/", "\\")
+            self.assertEqual(
+                anchor_path_for(ledger, explicit_dir),
+                anchor_path_for(alt_sep, explicit_dir),
+            )
             self.assertEqual(
                 anchor_path_for(ledger, explicit_dir),
                 anchor_path_for(ledger.upper(), explicit_dir),
