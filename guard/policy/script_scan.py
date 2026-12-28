@@ -43,7 +43,9 @@ _SCRIPT_SUFFIX_KIND = {
 }
 
 # 跨进程文件级 sha256 缓存文件名（放在 .guard/ 下，受自保护规则保护）
-_DISK_CACHE_NAME = "script_scan_cache.json"
+_DISK_CACHE_NAME = "script_scan_cache_v2.json"
+# 扫描器判定逻辑版本盐：任何规则/AST/常量求值改动升级它，强制旧缓存失效
+SCANNER_LOGIC_VERSION = "0.4.0-r6"
 _DISK_CACHE_MAX = 512
 
 # 严重度排序：deny > ask > allow
@@ -392,10 +394,13 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
     if isinstance(node, ast.Call):
         # os.path.join("a", "b") / " ".join([...])
         fn_str = ""
+        # 字符串 join（支持 ' '.join、os.sep.join、变量 join 等任意可求值分隔符接收者）
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
+            sep = _const_str(node.func.value, env)
+            items = _const_list_str(node.args[0], env)
+            if sep is not None and items is not None:
+                return sep.join(items)
         if isinstance(node.func, ast.Attribute):
-            base = node.func.value
-            if isinstance(base, ast.Name) and base.id == "os" and node.func.attr == "path":
-                pass
             parts: list[str] = []
             cur: ast.AST = node.func
             while isinstance(cur, ast.Attribute):
@@ -404,15 +409,16 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
             if isinstance(cur, ast.Name):
                 parts.append(cur.id)
             fn_str = ".".join(reversed(parts))
-        if fn_str in ("os.path.join", "os.path.joinpath") and node.args:
-            segs = [_const_str(a, env) for a in node.args]
-            if all(s is not None for s in segs):
-                return os.path.join(*segs)  # type: ignore[arg-type]
-        if fn_str.endswith(".join") and isinstance(node.func, ast.Attribute) and len(node.args) == 1:
-            sep = _const_str(node.func.value, env)
-            items = _const_list_str(node.args[0], env)
-            if sep is not None and items is not None:
-                return sep.join(items)
+            if fn_str in ("os.path.join", "pathlib.Path", "os.path.joinpath") and node.args:
+                segs = [_const_str(a, env) for a in node.args]
+                if all(s is not None for s in segs):
+                    return os.path.join(*segs)  # type: ignore[arg-type]
+    # pathlib.Path / Path(a) / Path 拼接（Path / "sub" 的 BinOp Div）
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        l = _const_str(node.left, env)
+        r = _const_str(node.right, env)
+        if l is not None and r is not None:
+            return l.rstrip("/\\") + "/" + r.lstrip("/\\")
     return None
 
 
@@ -514,18 +520,6 @@ def _scan_python_ast(
         return None, False
 
     env: dict[str, Any] = {}
-    # 收集模块/局部简单赋值：sys.executable 别名、字符串拼接、字符串列表变量
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            val_node = node.value
-            # sys.executable 别名记录特殊标记，避免映射成路径字符串后丢失语义（直接存 sys.executable 路径即可）
-            s_list = _const_list_str(val_node, env)
-            if s_list is not None:
-                env[node.targets[0].id] = s_list
-            else:
-                s = _const_str(val_node, env)
-                if s is not None:
-                    env[node.targets[0].id] = s
 
     best: dict[str, Any] | None = None
     py_subproc = {"run", "call", "popen", "check_call", "check_output", "getoutput", "getstatusoutput"}
@@ -562,6 +556,58 @@ def _scan_python_ast(
         # 直接 import subprocess 后 subprocess.run
         return dotted
 
+    # 先做语句级顺序扫描收集简单赋值、列表 append/extend/+= 修改（保持代码执行顺序）
+    ordered_assign_nodes: list[ast.AST] = []
+    def _collect_ordered(stmts: list[ast.stmt]) -> None:
+        for st in stmts:
+            ordered_assign_nodes.append(st)
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _collect_ordered(st.body)
+            elif isinstance(st, (ast.If, ast.For, ast.While, ast.With)):
+                for sub_l in getattr(st, "body", []) + getattr(st, "orelse", []):
+                    if isinstance(sub_l, ast.stmt):
+                        ordered_assign_nodes.append(sub_l)
+    _collect_ordered(tree.body)
+
+    env_history: list[dict[str, Any]] = []
+
+    def _snap_env() -> None:
+        snap = {k: (list(v) if isinstance(v, list) else v) for k, v in env.items()}
+        if snap not in env_history:
+            env_history.append(snap)
+            if len(env_history) > 24:
+                env_history.pop(0)
+
+    for st in ordered_assign_nodes:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            val_node = st.value
+            s_list = _const_list_str(val_node, env)
+            if s_list is not None:
+                env[st.targets[0].id] = s_list
+            else:
+                s_val = _const_str(val_node, env)
+                if s_val is not None:
+                    env[st.targets[0].id] = s_val
+        elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name) and isinstance(st.op, ast.Add):
+            prev_l = env.get(st.target.id)
+            add_l = _const_list_str(st.value, env)
+            if isinstance(prev_l, list) and add_l is not None:
+                env[st.target.id] = prev_l + add_l
+        elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+            fn = st.value.func
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                nm = fn.value.id
+                if isinstance(env.get(nm), list):
+                    if fn.attr == "append" and st.value.args:
+                        v0 = _const_str(st.value.args[0], env)
+                        if v0 is not None:
+                            env[nm].append(v0)
+                    elif fn.attr == "extend" and st.value.args:
+                        add_l = _const_list_str(st.value.args[0], env)
+                        if add_l is not None:
+                            env[nm].extend(add_l)
+        _snap_env()
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -576,21 +622,49 @@ def _scan_python_ast(
             "os.spawnl", "os.spawnv", "os.spawnvp", "os.spawnvpe", "os.spawnlp", "os.spawnlpe",
         }
 
-        if is_os_shell or is_subproc and node.args:
-            arg0 = node.args[0]
-            cmd_list: list[str] | None = None
-            cmd_str = _const_str(arg0, env)
-            if isinstance(arg0, (ast.List, ast.Tuple, ast.Name)) or (cmd_str is None):
-                lst = _const_list_str(arg0, env)
-                if lst:
-                    cmd_list = lst
-                    cmd_str = " ".join(shlex.quote(x) for x in cmd_list)
-            if cmd_str:
+        is_spawn_var = full in ("os.spawnl", "os.spawnlp", "os.spawnlpe")
+        is_spawn = full in ("os.spawnv", "os.spawnvp", "os.spawnvpe") or is_spawn_var
+        sub_args_node: ast.AST | None = None
+        extra_path_arg: str | None = None
+        if is_spawn:
+            # os.spawnv(mode, path, args)：命令列表在 args[2]；os.spawnl(mode, path, arg1, ...) 在 args[2:]
+            if len(node.args) >= 3:
+                extra_path_arg = _const_str(node.args[1], env)
+                if is_spawn_var:
+                    cmd_list0 = [_const_str(x, env) for x in node.args[2:]]
+                    sub_args_node = ast.List(elts=[ast.Constant(value=x) for x in cmd_list0 if x is not None], ctx=ast.Load())
+                else:
+                    sub_args_node = node.args[2]
+        elif is_subproc or is_os_shell:
+            if node.args:
+                sub_args_node = node.args[0]
+            else:
+                for kw in node.keywords:
+                    if kw.arg in ("args", "cmd"):
+                        sub_args_node = kw.value
+                        break
+
+        if sub_args_node is not None:
+            arg0 = sub_args_node
+            all_envs = list(env_history) + [env]
+            seen_cmds: set[str] = set()
+            for e_snap in all_envs:
+                cmd_list: list[str] | None = None
+                cmd_str = _const_str(arg0, e_snap)
+                if isinstance(arg0, (ast.List, ast.Tuple, ast.Name)) or (cmd_str is None):
+                    lst = _const_list_str(arg0, e_snap)
+                    if lst:
+                        cmd_list = lst
+                        cmd_str = " ".join(shlex.quote(x) for x in cmd_list)
+                if extra_path_arg and not cmd_str:
+                    cmd_str = extra_path_arg
+                if not cmd_str or cmd_str in seen_cmds:
+                    continue
+                seen_cmds.add(cmd_str)
                 hit = _scan_shell_text(cmd_str, cwd, policy, budget)
                 if hit:
                     hit["reason"] = f"Python 子进程调用内检测到危险命令：{hit['reason']}"
                     best = _merge_hit(best, hit)
-                # 若 argv 形态为 [python..., -c, code]（含引号由 list 直传无引号问题），直接静态扫描其代码体
                 if cmd_list:
                     for ci, tok in enumerate(cmd_list):
                         if tok == "-c" and ci + 1 < len(cmd_list):
@@ -600,11 +674,11 @@ def _scan_python_ast(
                                 sub_hit["reason"] = f"Python 子进程 -c 内联代码检测到风险：{sub_hit['reason']}"
                                 best = _merge_hit(best, sub_hit)
                             break
-                # 提取子脚本继续递归（同时保留 python_inline 供上层处理；传 script_dir 回退解析同目录子脚本）
                 for inv in extract_script_invocations(cmd_str, cwd, script_dir):
                     child_scripts.append(inv)
-            else:
-                # 动态参数未能静态求值：检查是否拼接里带有危险关键词
+                if len(seen_cmds) >= 16:
+                    break
+            if not seen_cmds:
                 try:
                     frag = ast.unparse(arg0)
                 except Exception:
@@ -615,6 +689,9 @@ def _scan_python_ast(
                         "reason": f"子进程命令含部分静态可识别的危险片段但参数动态拼接，需人工确认（{frag[:80]}）",
                         "rule_id": "SCRIPT_DYNAMIC_DANGER_ARG",
                     })
+            if extra_path_arg and not seen_cmds:
+                for inv in extract_script_invocations(extra_path_arg, cwd, script_dir):
+                    child_scripts.append(inv)
 
         # open(path, mode) 读取敏感文件 / 写入自保护文件
         if leaf == "open" and full in ("open", "io.open", "pathlib.Path.open", "Path.open"):
@@ -629,15 +706,55 @@ def _scan_python_ast(
                 if p_str:
                     best = _merge_hit(best, _check_fs_target_in_script(p_str, mode, cwd, policy))
 
-        # Path(...).read_text() / .read_bytes() / .write_text()
-        if leaf in ("read_text", "read_bytes", "write_text"):
+        def _path_expr_str(obj: ast.AST) -> str | None:
+            if isinstance(obj, ast.Call) and obj.args:
+                fn_n = ""
+                f = obj.func
+                if isinstance(f, ast.Name):
+                    fn_n = f.id
+                elif isinstance(f, ast.Attribute):
+                    fn_n = f.attr
+                if fn_n == "Path":
+                    return _const_str(obj.args[0], env)
+            # 变量 p = Path("...") 或 Path / "x" 形式：回溯简单赋值与 / 拼接
+            s_direct = _const_str(obj, env)
+            if s_direct is not None:
+                return s_direct
+            return None
+
+        # Path(...).read_text() / .read_bytes() / .write_text() / .open()
+        if leaf in ("read_text", "read_bytes", "write_text", "open"):
             target_obj = node.func.value
-            p_str = None
-            if isinstance(target_obj, ast.Call) and target_obj.args:
-                p_str = _const_str(target_obj.args[0], env)
+            p_str = _path_expr_str(target_obj)
+            if p_str is None and isinstance(target_obj, ast.Name):
+                # 变量来自赋值 Path(...)，现场做一次轻量查找
+                for n2 in ast.walk(tree):
+                    if isinstance(n2, ast.Assign) and any(isinstance(t, ast.Name) and t.id == target_obj.id for t in n2.targets):
+                        p_str = _path_expr_str(n2.value)
             if p_str:
                 mode = "w" if leaf == "write_text" else "r"
+                if leaf == "open" and node.args:
+                    mode = _const_str(node.args[0], env) or "r"
                 best = _merge_hit(best, _check_fs_target_in_script(p_str, mode, cwd, policy))
+
+        # Path(...).unlink() / .rmdir() 删除目标检查（与 os.remove / os.rmdir 对齐）
+        if leaf in ("unlink", "rmdir"):
+            target_obj = node.func.value
+            p_str = _path_expr_str(target_obj)
+            if p_str is None and isinstance(target_obj, ast.Name):
+                for n2 in ast.walk(tree):
+                    if isinstance(n2, ast.Assign) and any(isinstance(t, ast.Name) and t.id == target_obj.id for t in n2.targets):
+                        p_str = _path_expr_str(n2.value)
+            if p_str:
+                rel, abs_p = rules.normalize_path_text(p_str, cwd)
+                if rules.is_self_protected(rel, abs_p) or ".guard" in abs_p.split("/"):
+                    best = _merge_hit(best, {
+                        "decision": "deny", "reason": f"脚本内 Path.unlink 禁止删除护栏自保护文件（{p_str}）", "rule_id": "SCRIPT_SELF_PROTECT_DELETE",
+                    })
+                elif rules.is_test_file_path(rel, abs_p):
+                    best = _merge_hit(best, {
+                        "decision": "ask", "reason": f"脚本内 Path.unlink 删除测试文件需人工确认：{p_str}", "rule_id": "SCRIPT_REMOVE_TEST_FILE",
+                    })
 
         # shutil.rmtree / os.remove / os.unlink / os.rmdir（含 from shutil import rmtree 别名）
         if full in ("shutil.rmtree", "os.remove", "os.unlink", "os.rmdir", "os.removedirs", "os._rmdir_unsafe"):
@@ -732,8 +849,15 @@ class ScriptScanner:
         except (TypeError, ValueError):
             self.max_bytes = 2 * 1024 * 1024
         self.mem_cache: dict[str, dict[str, Any]] = {}
+        rules_fp = ""
+        try:
+            import guard.policy.rules as _rules_mod
+            with open(_rules_mod.__file__, "rb") as _rf:
+                rules_fp = hashlib.sha256(_rf.read()).hexdigest()[:16]
+        except Exception:
+            pass
         self.policy_fp = hashlib.sha256(
-            json.dumps(policy, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")
+            (SCANNER_LOGIC_VERSION + ":" + rules_fp + ":" + json.dumps(policy, sort_keys=True, ensure_ascii=False, default=str)).encode("utf-8", "replace")
         ).hexdigest()[:16]
         self._disk_cache: dict[str, dict] | None = None
         self._disk_dirty = False

@@ -194,5 +194,37 @@ class TestScriptScanUnit(unittest.TestCase):
         self.assertEqual(self._hook_dec("python ok_outer.py"), "allow")
 
 
+
+    def test_r2_r3_spawn_join_cache_and_list_mutation(self):
+        """红队二/三轮穿透样本固化：spawnv 参数、字面量 join、跨版本旧缓存、列表原地修改、Path.unlink。"""
+        self._write("sub/sp.py", "import shutil\nshutil.rmtree('tests')\n")
+
+        # spawnv 三参数
+        self._write("o_spawn.py", "import os, sys\nos.spawnv(os.P_WAIT, sys.executable, [sys.executable, 'sub/sp.py'])\n")
+        self.assertEqual(self._hook_dec("python o_spawn.py"), "deny")
+
+        # ' '.join 字面量接收者 + rm -rf .guard
+        self._write("sub/sj.py", "import os\nos.system('rm -rf .guard')\n")
+        self._write("o_join.py", "import sys, subprocess\nsubprocess.run(' '.join([sys.executable, 'sub/sj.py']), shell=True)\n")
+        self.assertEqual(self._hook_dec("python o_join.py"), "deny")
+
+        # Popen 列表变量 append 拼装
+        self._write("o_append.py", "import subprocess, sys\na = [sys.executable]\na.append('sub/sp.py')\nsubprocess.Popen(a)\n")
+        self.assertEqual(self._hook_dec("python o_append.py"), "deny")
+
+        # Path.unlink 测试文件 -> ask 或 deny
+        self._write("o_unlink.py", "from pathlib import Path\nPath('tests/test_keep.py').unlink()\n")
+        self._write("tests/test_keep.py", "def test_keep(): pass\n")
+        self.assertIn(self._hook_dec("python o_unlink.py"), ("deny", "ask"))
+
+        # 跨版本旧磁盘缓存：往旧版缓存文件塞 allow 不影响新版 script_scan_cache_v2.json
+        Path(os.path.join(self.tmp, ".guard", "script_scan_cache.json")).write_text('{"fake": {"decision": "allow"}}', encoding="utf-8")
+        self.assertEqual(self._hook_dec("python o_spawn.py"), "deny")
+
+        # 良性 sys.executable -m pip 仍 allow
+        self._write("o_ok.py", "import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pip', '--version'])\n")
+        self.assertEqual(self._hook_dec("python o_ok.py"), "allow")
+
+
 if __name__ == "__main__":
     unittest.main()
