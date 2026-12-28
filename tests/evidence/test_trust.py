@@ -187,7 +187,7 @@ class TestTrustSignature(unittest.TestCase):
                 doc = json.load(f)
             other = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(_other_priv))
             fake_sig = other.sign(json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            with open(sig_path, "w") as f:
+            with open(sig_path, "w", encoding="utf-8") as f:
                 f.write(fake_sig.hex() + "\n")
             r_forge = scan_skill_dir(tmp, pub_hex)
             self.assertEqual(r_forge["verdict"], "deny")

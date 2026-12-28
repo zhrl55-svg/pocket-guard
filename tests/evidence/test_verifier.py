@@ -68,7 +68,7 @@ class TestVerifierGit(unittest.TestCase):
     def test_no_command_is_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = snapshot_repo(tmp)
-            with open(os.path.join(tmp, "model_says_done.txt"), "w") as f:
+            with open(os.path.join(tmp, "model_says_done.txt"), "w", encoding="utf-8") as f:
                 f.write("我做完了")  # 模型写了文件但没给验证命令
             res = verify_claim(tmp, base, None)
             self.assertEqual(res["status"], "unknown")
@@ -101,7 +101,7 @@ class TestVerifierGit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             names = ["f1.txt", "f2.txt", "f3.txt", "test_a.py"]
             for n in names:
-                with open(os.path.join(tmp, n), "w") as f:
+                with open(os.path.join(tmp, n), "w", encoding="utf-8") as f:
                     f.write("x")
             base = snapshot_repo(tmp)
             for n in ["f1.txt", "f2.txt", "f3.txt"]:
@@ -120,20 +120,20 @@ class TestVerifierGit(unittest.TestCase):
             os.makedirs(os.path.join(tmp, ".guard"))
             os.makedirs(os.path.join(tmp, "build"))
             os.makedirs(os.path.join(tmp, "__pycache__"))
-            with open(os.path.join(tmp, "src.py"), "w") as f:
+            with open(os.path.join(tmp, "src.py"), "w", encoding="utf-8") as f:
                 f.write("print(1)\n")
-            with open(os.path.join(tmp, ".guard", "audit.jsonl"), "w") as f:
+            with open(os.path.join(tmp, ".guard", "audit.jsonl"), "w", encoding="utf-8") as f:
                 f.write("log1\n")
-            with open(os.path.join(tmp, "build", "out.bin"), "w") as f:
+            with open(os.path.join(tmp, "build", "out.bin"), "w", encoding="utf-8") as f:
                 f.write("bin")
 
             base = snapshot_repo(tmp)
             self.assertEqual(base["kind"], "fs")
             self.assertEqual(list(base["files"].keys()), ["src.py"])
 
-            with open(os.path.join(tmp, ".guard", "audit.jsonl"), "a") as f:
+            with open(os.path.join(tmp, ".guard", "audit.jsonl"), "a", encoding="utf-8") as f:
                 f.write("log2\n")
-            with open(os.path.join(tmp, "build", "out.bin"), "w") as f:
+            with open(os.path.join(tmp, "build", "out.bin"), "w", encoding="utf-8") as f:
                 f.write("changed")
 
             # 不带 test_command → 噪音目录写入不应产生 files_modified/added
