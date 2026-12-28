@@ -11,4 +11,8 @@ venv/
 reports/
 .pypirc
 .env
-dist/
+
+# 只忽略仓库根的构建产物目录。
+# 注意：不能用 `dist/`——该模式会匹配任意层级，
+# 会连带忽略 tests/dist/ 下的测试文件（曾导致 CI 漏跑两个测试文件）。
+/dist/
