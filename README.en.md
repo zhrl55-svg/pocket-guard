@@ -37,7 +37,7 @@ Pocket Guard compares test-file *strength metrics* against a pre-task baseline. 
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **192 tests, all green**.
+Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **202 tests, all green**.
 
 **See it run** — no Claude Code, no network, standard library only:
 
@@ -69,7 +69,21 @@ It builds a throwaway project in a temp dir and plays out four acts: take a base
 
 Requirements: **Python 3.10+** (tested on 3.14). The only third-party dependency is `cryptography>=42,<52`.
 
-### Step 1 — install the package and wire the hook
+### Install the package
+
+```bash
+pip install pocket-guard
+```
+
+Or from source (needed for plugin mode, or if you want to modify it):
+
+```bash
+pip install git+https://github.com/zhrl55-svg/pocket-guard.git
+```
+
+Package page: <https://pypi.org/project/pocket-guard/>
+
+### Step 1 — wire the hook into a project
 
 ```bash
 # Install into one specific project (replace with your project path):
@@ -80,7 +94,7 @@ python install-claude-hook.py --target /path/to/your-project
 ```
 
 This does three things:
-1. `pip install`s this directory as `pocket-guard` (skip with `--no-pip-install`);
+1. makes sure `pocket-guard` is installed (skipped if already present; disable with `--no-pip-install`);
 2. writes a PreToolUse hook into `<project>/.claude/settings.json` as `"C:/…/python.exe" -B -m guard.cli pretool` (all forward slashes, so paths with spaces work);
 3. backs up the original config to `.claude/settings.json.<timestamp>.bak` first. **Re-running is idempotent** — no duplicate entries, and your existing hooks and permissions are left alone.
 
@@ -330,7 +344,7 @@ Verified on **Claude Code 2.1.358** with `--plugin-dir` mounting:
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run the four `unittest` suites above before opening a PR — 192 tests, all green.
+Issues and pull requests are welcome. Please run the four `unittest` suites above before opening a PR — 202 tests, all green.
 
 ## License
 

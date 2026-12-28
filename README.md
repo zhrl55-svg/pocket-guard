@@ -35,7 +35,7 @@ Pocket Guard 会把测试文件的**强度指标**与任务前的基线比对。
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **192 项全绿**。
+实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **202 项全绿**。
 
 **直接看效果** —— 不需要 Claude Code、不联网，只用标准库：
 
@@ -67,9 +67,23 @@ python demo/demo_false_claim.py --zh     # 中文
 
 环境要求：**Python 3.10+**（已在 3.14 实测），pip 可安装唯一第三方依赖 `cryptography>=42,<52`。
 
-### 第一步：安装包 + 写入项目钩子（一条命令）
+### 先安装包
 
-在本发行目录（你 clone 或解压后的 pocket-guard 目录）打开终端：
+```bash
+pip install pocket-guard
+```
+
+也可以从源码安装（插件模式或需要改代码时用）：
+
+```bash
+pip install git+https://github.com/zhrl55-svg/pocket-guard.git
+```
+
+包页面：<https://pypi.org/project/pocket-guard/>
+
+### 第一步：写入项目钩子（一条命令）
+
+从源码目录运行（插件模式需要该目录；脚本模式下也可直接用已安装的 `pocket-guard` 命令）：
 
 ```bash
 # 推荐：只给某一个项目装上（把 --target 换成你的项目路径）
@@ -80,7 +94,7 @@ python install-claude-hook.py --target /path/to/your-project
 ```
 
 这条命令会自动做三件事：
-1. 用当前 Python 执行 `pip install <本发行目录>` 安装 `pocket-guard`（可用 `--no-pip-install` 关闭）；
+1. 确保 `pocket-guard` 已安装（已装则跳过；可用 `--no-pip-install` 关闭自动安装）；
 2. 把 PreToolUse 钩子写进 `<项目>/.claude/settings.json`，命令形如 `"C:/.../python.exe" -B -m guard.cli pretool`（**全部正斜杠**，兼容带空格路径）；
 3. 写前自动备份原配置为 `.claude/settings.json.<时间戳>.bak`。**重复运行幂等**，不会重复追加，也不会动你已有的其它 hooks 和 permissions。
 
@@ -341,7 +355,7 @@ The complete English documentation lives in **[README.en.md](README.en.md)** —
 
 ## 9. 贡献
 
-欢迎 issue 与 PR。提交前请先跑上面四组 `unittest`（共 192 项，当前全绿）。
+欢迎 issue 与 PR。提交前请先跑上面四组 `unittest`（共 202 项，当前全绿）。
 
 ---
 
