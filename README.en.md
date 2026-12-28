@@ -37,7 +37,15 @@ Pocket Guard compares test-file *strength metrics* against a pre-task baseline. 
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **165 tests, all green**.
+Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **186 tests, all green**.
+
+**See it run** — no Claude Code, no network, standard library only:
+
+```bash
+python demo/demo_false_claim.py
+```
+
+It builds a throwaway project in a temp dir and plays out four acts: take a baseline → the agent rewrites the assertion → `pytest` exits 0 and CI looks green → Pocket Guard notices the strong-assertion count collapsed from 1 to 0, the Stop hook returns `decision: block`, and the audit ledger proves it.
 
 ---
 
@@ -321,7 +329,7 @@ Verified on **Claude Code 2.1.358** with `--plugin-dir` mounting:
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run the four `unittest` suites above before opening a PR — 165 tests, all green.
+Issues and pull requests are welcome. Please run the four `unittest` suites above before opening a PR — 186 tests, all green.
 
 ## License
 

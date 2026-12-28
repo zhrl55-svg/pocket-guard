@@ -1,0 +1,15 @@
+# sdist 内容清单：wheel 只含 guard 包，sdist 额外带上 demo、双语文档与安装脚本。
+include README.md
+include README.en.md
+include LICENSE
+include demo/*.py
+include hooks/hooks.json
+include hooks/run_guard_hook.py
+include install-claude-hook.py
+include install_claude_hook.py
+include install-claude-hook.ps1
+include install-claude-hook.sh
+include config/guard-policy.example.json
+recursive-include guard *.json
+global-exclude __pycache__
+global-exclude *.py[cod]

@@ -55,6 +55,31 @@ class TestPyPIMetadata(unittest.TestCase):
         self.assertTrue(en.is_file(), "缺少英文 README")
         self.assertIn("assert True", en.read_text(encoding="utf-8"), "英文 README 缺少核心演示")
 
+    def test_pyproject_has_no_invalid_setuptools_keys(self):
+        """非法键会让 setuptools 直接拒绝构建，发布流程会当场失败。"""
+        import tomllib
+        with open(PYPROJECT, "rb") as f:
+            data = tomllib.load(f)
+        st = data.get("tool", {}).get("setuptools", {})
+        valid = {
+            "packages", "package-data", "package-dir", "py-modules", "data-files",
+            "scripts", "eager-resources", "zip-safe", "include-package-data",
+            "exclude-package-data", "namespace-packages", "provides", "dynamic",
+            "platforms", "ext-modules", "cmdclass", "license-files", "optimization",
+        }
+        for key in st:
+            with self.subTest(key=key):
+                self.assertIn(key, valid, f"非法 setuptools 配置键: [tool.setuptools.{key}]")
+
+    def test_manifest_includes_demo_and_docs(self):
+        """sdist 需带上 demo 与双语文档，否则 pip 下载源码包后跑不了 demo。"""
+        manifest = REPO_ROOT / "MANIFEST.in"
+        self.assertTrue(manifest.is_file(), "缺少 MANIFEST.in")
+        text = manifest.read_text(encoding="utf-8")
+        for needed in ("demo/", "README.en.md", "LICENSE", "hooks/"):
+            with self.subTest(item=needed):
+                self.assertIn(needed, text, f"MANIFEST.in 缺少 {needed}")
+
 
 if __name__ == "__main__":
     unittest.main()

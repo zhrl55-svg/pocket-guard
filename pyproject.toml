@@ -41,7 +41,7 @@ pocket-guard = "guard.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["guard*"]
-exclude = ["tests*", "docs*"]
+exclude = ["tests*", "docs*", "demo*"]
 
 [tool.setuptools.package-data]
 "guard.data" = ["*.json"]
