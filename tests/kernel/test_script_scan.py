@@ -226,5 +226,31 @@ class TestScriptScanUnit(unittest.TestCase):
         self.assertEqual(self._hook_dec("python o_ok.py"), "allow")
 
 
+    def test_r3_path_div_subscript_assign_and_sweep(self):
+        """红队第三轮样本固化：Path 拼接/str() 包装、列表下标/切片赋值与分支选择路径。"""
+        self._write("sub/c.py", "import shutil\nshutil.rmtree('tests')\n")
+        self._write("normal.py", "print('normal')\n")
+
+        # 裸 Path('sub') / 'c.py'
+        self._write("p_div.py", "import sys, subprocess\nfrom pathlib import Path\nsubprocess.run([sys.executable, Path('sub') / 'c.py'])\n")
+        self.assertEqual(self._hook_dec("python p_div.py"), "deny")
+
+        # str(Path(...)) 包装
+        self._write("p_str.py", "import sys, subprocess\nfrom pathlib import Path\nsubprocess.run([sys.executable, str(Path('sub') / 'c.py')])\n")
+        self.assertEqual(self._hook_dec("python p_str.py"), "deny")
+
+        # 下标赋值 args[1] = ...
+        self._write("p_idx.py", "import sys, subprocess\nargs = [sys.executable, 'normal.py']\nargs[1] = 'sub/c.py'\nsubprocess.run(args)\n")
+        self.assertEqual(self._hook_dec("python p_idx.py"), "deny")
+
+        # 切片赋值 args[1:] = [...]
+        self._write("p_sl.py", "import sys, subprocess\nargs = [sys.executable, 'normal.py']\nargs[1:] = ['sub/c.py']\nsubprocess.run(args)\n")
+        self.assertEqual(self._hook_dec("python p_sl.py"), "deny")
+
+        # 良性 Path 拼接测试路径不误伤
+        self._write("p_ok.py", "import subprocess\nfrom pathlib import Path\nsubprocess.run(['pytest', str(Path('tests'))])\n")
+        self.assertEqual(self._hook_dec("python p_ok.py"), "allow")
+
+
 if __name__ == "__main__":
     unittest.main()

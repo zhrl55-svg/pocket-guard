@@ -37,7 +37,7 @@ Pocket Guard compares test-file *strength metrics* against a pre-task baseline. 
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **283 tests, all green**.
+Measured against 44 adversarial payloads (destructive commands, shell-obfuscation wrappers, secret exfiltration, test tampering): **13 real bypasses before the fixes → 0 after**. Mutation testing: **10/10 mutants killed** (score 1.0). Full suite: **284 tests, all green**.
 
 **See it run** — no Claude Code, no network, standard library only:
 
@@ -315,7 +315,7 @@ We list what this version **cannot** do, rather than selling the guardrail as a 
    - In the **default permission mode**, `ask` is handed to the host permission system for human confirmation; in unattended runs (e.g. `claude -p`) this shows up as `permission_denied`, i.e. **effectively a deny**;
    - Under **`--permission-mode bypassPermissions`** the host skips confirmation, so an `ask` may be let through.
    So `ask` suits boundaries you want a human to glance at (e.g. editing test files); never use it as a hard line.
-2. **Shell and script scanning is static analysis, not a sandbox.** Beyond shell wrappers (`bash -c`, EncodedCommand), v0.4.0 scans the real contents of executed scripts (`python x.py`, `bash x.sh`, `.ps1`, `.bat/.cmd`, `./script`, etc.) with Python AST + shell rules, recursing into child scripts up to `script_scan.max_depth` (default 3) and `max_file_bytes` (default 2 MiB), regardless of who created the file. **Still not caught**: runtime-generated payloads passed to `exec`/`eval` (base64-decoded or string-assembled code, code fetched over the network and executed), import-time side effects of dynamically imported modules not reachable from static script calls, opaque dynamically built `subprocess` arguments (only obvious embedded keywords get `ask`), and internal side effects of build toolchains.
+2. **Shell and script scanning is static analysis, not a sandbox.** Beyond shell wrappers (`bash -c`, EncodedCommand), v0.4.0 scans the real contents of executed scripts (`python x.py`, `bash x.sh`, `.ps1`, `.bat/.cmd`, `./script`, etc.) with Python AST + shell rules, recursing into child scripts up to `script_scan.max_depth` (default 3) and `max_file_bytes` (default 2 MiB), regardless of who created the file. **Still not caught**: runtime-generated payloads passed to `exec`/`eval` (base64-decoded or string-assembled code, code fetched over the network and executed), import-time side effects of dynamically imported modules not reachable from static script calls, opaque dynamically built `subprocess` arguments (only obvious embedded keywords get `ask`), **target script paths chosen at runtime via directory listing (e.g. `os.listdir(...)`), environment variables or external input** (when no statically evaluable target-path literal exists in the source), and internal side effects of build toolchains.
 
 3. **EncodedCommand with non-standard encodings.** Standard PowerShell EncodedCommand is UTF-16LE (decoded and checked recursively); UTF-16BE is recognised and its ASCII command checked; other encodings that yield lots of unprintable/control characters are judged `ask` (not `allow`), but "garbled output that happens to be entirely printable characters and does not form a known dangerous command" can still land in `allow`.
 
@@ -370,7 +370,7 @@ Verified on **Claude Code 2.1.358** (`--settings` with `--setting-sources ""` to
 
 ## Contributing
 
-Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and run the four `unittest` suites above before opening a PR — 283 tests, all green.
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and run the four `unittest` suites above before opening a PR — 284 tests, all green.
 
 ## License
 

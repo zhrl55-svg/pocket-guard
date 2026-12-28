@@ -35,7 +35,7 @@ Pocket Guard 会把测试文件的**强度指标**与任务前的基线比对。
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **283 项全绿**。
+实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **284 项全绿**。
 
 **直接看效果** —— 不需要 Claude Code、不联网，只用标准库：
 
@@ -334,7 +334,7 @@ echo "exit=$?"
    - **默认权限模式**下，`ask` 会转交宿主权限系统请求人工确认；无人值守场景（如 `claude -p`）会表现为 `permission_denied`，即**等同 deny**；
    - **`--permission-mode bypassPermissions`** 下，宿主会跳过确认，`ask` 可能被直接放行。
    因此 `ask` 适合「需要人看一眼」的边界（如改测试文件），不要用作硬底线。
-2. **Shell 与脚本内容静态扫描的边界（原「先写脚本再执行」已大幅缓解）**：命令规则覆盖混淆、管道、`bash -c`、PowerShell `-EncodedCommand` 等；v0.4.0 起对被执行脚本文件（`python x.py`、`bash x.sh`、`.ps1`、`bat/cmd`、`./script` 等）按真实内容做 AST + shell 规则递归扫描（默认 3 层、单文件 2MB），不再区分脚本是否由 agent 刚写入。**仍挡不住**：运行期动态生成 payload 再 `exec`/`eval`（如 base64/字符串拼接解密后执行、从网络拉代码后 `exec`）、Python 动态 `import` 目标模块在导入时做副作用且未显式出现在被扫描文件调用链里、非静态可提取的 `subprocess` 参数（动态构造命令对象仅在部分关键词明显时给 `ask`）、以及编译型工具链内部副作用。Bash 重定向写路径也只解析常见形式。
+2. **Shell 与脚本内容静态扫描的边界（原「先写脚本再执行」已大幅缓解）**：命令规则覆盖混淆、管道、`bash -c`、PowerShell `-EncodedCommand` 等；v0.4.0 起对被执行脚本文件（`python x.py`、`bash x.sh`、`.ps1`、`bat/cmd`、`./script` 等）按真实内容做 AST + shell 规则递归扫描（默认 3 层、单文件 2MB），不再区分脚本是否由 agent 刚写入。**仍挡不住**：运行期动态生成 payload 再 `exec`/`eval`（如 base64/字符串拼接解密后执行、从网络拉代码后 `exec`）、Python 动态 `import` 目标模块在导入时做副作用且未显式出现在被扫描文件调用链里、非静态可提取的 `subprocess` 参数（仅含零散危险关键词时给 `ask`）、**运行时通过目录枚举（如 `os.listdir(...)` 挑文件）、环境变量或外部输入动态决定目标脚本路径**（源码中不存在可静态求值的目标路径字面量时无法预知实际执行哪个文件）、以及编译型工具链内部副作用。Bash 重定向写路径也只解析常见形式。
 3. **EncodedCommand 非标准编码**：标准 PowerShell EncodedCommand 为 UTF-16LE（会解出命令并递归检查）；UTF-16BE 可识别 ASCII 命令并检查；其它乱码编码只要含大量不可打印/控制字符会判 `ask`（非 `allow`），但「恰好全是可打印汉字/字符的混合编码乱码且不构成已知危险命令」仍可能落入 `allow`。
 4. **预算闸 token 自动算账与并发字段（token 依赖外部写入已大幅缓解）**：Claude Code 会话只要 hook 输入带 `transcript_path` 和 `session_id`，`max_total_tokens` 即自动生效（按 `message.id` 去重、默认口径 input+output+cache_creation）。**仍残余**：token 统计取决于宿主落盘时机——刚发生的一轮模型输出若尚未写入 transcript 文件，当前这一次工具调用看到的还是上次已落盘的累计（极短窗口延迟）；`cache_read_input_tokens` 默认不计入（若关心缓存占用需设 `include_cache_read_tokens: true`）；`max_concurrent_subagents` 与 `max_session_duration_seconds` 中的并发子代理数仍依赖 `.guard/budget.json` 的 `active_subagents`（时长可由起点时间推算）。审计账本只记 PreToolUse/Stop/SessionStart 事件，窗口调用频率不含未触发钩子的工具。
 5. **Stop 钩子防循环即「最多拦一次」**：按 Claude Code 契约，`stop_hook_active=true` 时必须放行。也就是说 Stop 防谎报钩子对同一次结束请求**只会 block 一次**：agent 第一轮结束后被拦去修，第二轮若仍没修好，Claude Code 传 `stop_hook_active=true` 时会放行并在 stderr/审计账本留下 `STOP_HOOK_ACTIVE_PASS` 提示。需要硬阻断完成，请用外部编排器调用 `pocket-guard verify` 并检查退出码（不靠模型自己决定何时停）。
@@ -390,7 +390,7 @@ The complete English documentation lives in **[README.en.md](README.en.md)** —
 
 ## 9. 贡献
 
-欢迎 issue 与 PR。开发环境、wheel 构建与红队测试说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交前请先跑上面四组 `unittest`（共 283 项，当前全绿）。
+欢迎 issue 与 PR。开发环境、wheel 构建与红队测试说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交前请先跑上面四组 `unittest`（共 284 项，当前全绿）。
 
 ---
 

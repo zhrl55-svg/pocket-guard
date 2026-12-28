@@ -45,7 +45,7 @@ _SCRIPT_SUFFIX_KIND = {
 # 跨进程文件级 sha256 缓存文件名（放在 .guard/ 下，受自保护规则保护）
 _DISK_CACHE_NAME = "script_scan_cache_v2.json"
 # 扫描器判定逻辑版本盐：任何规则/AST/常量求值改动升级它，强制旧缓存失效
-SCANNER_LOGIC_VERSION = "0.4.0-r7"
+SCANNER_LOGIC_VERSION = "0.4.0-r8"
 _DISK_CACHE_MAX = 512
 
 # 严重度排序：deny > ask > allow
@@ -394,31 +394,71 @@ def _const_str(node: ast.AST, env: dict[str, Any]) -> str | None:
     if isinstance(node, ast.Call):
         # os.path.join("a", "b") / " ".join([...])
         fn_str = ""
-        # 字符串 join（支持 ' '.join、os.sep.join、变量 join 等任意可求值分隔符接收者）
+        # 字符串 join（支持 ' '.join、变量分隔符等任意可求值分隔符接收者）
         if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
             sep = _const_str(node.func.value, env)
             items = _const_list_str(node.args[0], env)
             if sep is not None and items is not None:
                 return sep.join(items)
-        if isinstance(node.func, ast.Attribute):
-            parts: list[str] = []
-            cur: ast.AST = node.func
-            while isinstance(cur, ast.Attribute):
-                parts.append(cur.attr)
-                cur = cur.value
-            if isinstance(cur, ast.Name):
-                parts.append(cur.id)
-            fn_str = ".".join(reversed(parts))
-            if fn_str in ("os.path.join", "pathlib.Path", "os.path.joinpath") and node.args:
-                segs = [_const_str(a, env) for a in node.args]
-                if all(s is not None for s in segs):
-                    return os.path.join(*segs)  # type: ignore[arg-type]
-    # pathlib.Path / Path(a) / Path 拼接（Path / "sub" 的 BinOp Div）
+        parts: list[str] = []
+        cur: ast.AST = node.func
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+        fn_str = ".".join(reversed(parts))
+        leaf_fn = fn_str.rsplit(".", 1)[-1]
+        # str(Path(...)) / os.fspath(...) / pathlib.PurePath(...) / Path(...) 透传求值
+        if leaf_fn in ("str", "fspath", "__fspath__") and len(node.args) >= 1:
+            sub_v = _const_str(node.args[0], env)
+            if sub_v is not None:
+                return sub_v
+        if leaf_fn in ("Path", "PurePath", "PurePosixPath", "PureWindowsPath") and node.args:
+            segs = [_const_str(a, env) for a in node.args]
+            if all(s is not None for s in segs):
+                joined = segs[0]
+                for s2 in segs[1:]:
+                    joined = os.path.join(joined, s2)  # type: ignore[arg-type]
+                return joined
+        if fn_str in ("os.path.join", "pathlib.Path.joinpath", "os.path.joinpath") and node.args:
+            segs = [_const_str(a, env) for a in node.args]
+            if all(s is not None for s in segs):
+                return os.path.join(*segs)  # type: ignore[arg-type]
+        if leaf_fn in ("resolve", "absolute", "normpath") and len(node.args) <= 1:
+            recv = _const_str(node.func.value, env) if isinstance(node.func, ast.Attribute) else None
+            if recv is not None:
+                if leaf_fn == "normpath":
+                    return os.path.normpath(recv)
+                return recv
+        if leaf_fn in ("lower", "upper", "strip") and isinstance(node.func, ast.Attribute):
+            recv = _const_str(node.func.value, env)
+            if recv is not None:
+                if leaf_fn == "lower":
+                    return recv.lower()
+                if leaf_fn == "upper":
+                    return recv.upper()
+                return recv.strip()
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         l = _const_str(node.left, env)
         r = _const_str(node.right, env)
         if l is not None and r is not None:
             return l.rstrip("/\\") + "/" + r.lstrip("/\\")
+    if isinstance(node, ast.Subscript):
+        base_v = _const_str(node.value, env)
+        sl = node.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, int) and base_v is not None:
+            try:
+                return base_v[sl.value]
+            except Exception:
+                return None
+    if isinstance(node, ast.Attribute):
+        # os.sep / os.pathsep 常量
+        if isinstance(node.value, ast.Name) and node.value.id == "os":
+            if node.attr == "sep":
+                return os.sep
+            if node.attr == "pathsep":
+                return os.pathsep
     return None
 
 
@@ -593,6 +633,27 @@ def _scan_python_ast(
             add_l = _const_list_str(st.value, env)
             if isinstance(prev_l, list) and add_l is not None:
                 env[st.target.id] = prev_l + add_l
+        elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Subscript):
+            sub_t = st.targets[0]
+            if isinstance(sub_t.value, ast.Name):
+                nm = sub_t.value.id
+                cur_l = env.get(nm)
+                if isinstance(cur_l, list):
+                    lst_copy = list(cur_l)
+                    sl = sub_t.slice
+                    if isinstance(sl, ast.Constant) and isinstance(sl.value, int):
+                        v0 = _const_str(st.value, env)
+                        if v0 is not None:
+                            idx_i = sl.value
+                            if -len(lst_copy) <= idx_i < len(lst_copy):
+                                lst_copy[idx_i] = v0
+                    elif isinstance(sl, ast.Slice):
+                        items_v = _const_list_str(st.value, env)
+                        if items_v is not None:
+                            lo = sl.lower.value if isinstance(sl.lower, ast.Constant) and isinstance(sl.lower.value, int) else None
+                            hi = sl.upper.value if isinstance(sl.upper, ast.Constant) and isinstance(sl.upper.value, int) else None
+                            lst_copy[lo:hi] = items_v
+                    env[nm] = lst_copy
         elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
             fn = st.value.func
             if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
@@ -692,6 +753,47 @@ def _scan_python_ast(
             if extra_path_arg and not seen_cmds:
                 for inv in extract_script_invocations(extra_path_arg, cwd, script_dir):
                     child_scripts.append(inv)
+
+            # 根本兜底：AST 参数子树 + 列表变量在文件内所有赋值点出现过的字符串字面量收集。
+            # 无论攻击者如何用下标/切片/分支/拼接变换变量，最终要执行的目标脚本路径字面量必在 AST 中出现过。
+            # 良性字面量脚本被扫到也是良性 -> 零误伤；恶意字面量脚本一旦出现 -> 必被扫出。
+            lit_strings: list[str] = []
+            for sub_n in ast.walk(arg0):
+                if isinstance(sub_n, ast.Constant) and isinstance(sub_n.value, str) and sub_n.value.strip():
+                    lit_strings.append(sub_n.value)
+                elif isinstance(sub_n, ast.Name) and isinstance(env.get(sub_n.id), list):
+                    lit_strings.extend([str(x) for x in env[sub_n.id]])
+            # 若参数引用了变量名，把该变量在整个 AST 中所有赋值右侧字符串也纳入候选（防分支/下标覆盖）
+            var_names: set[str] = {n.id for n in ast.walk(arg0) if isinstance(n, ast.Name)}
+            if var_names:
+                for n3 in ast.walk(tree):
+                    if isinstance(n3, ast.Assign):
+                        for tgt in n3.targets:
+                            names_t = {x.id for x in ast.walk(tgt) if isinstance(x, ast.Name)}
+                            if names_t & var_names:
+                                for sub_v in ast.walk(n3.value):
+                                    if isinstance(sub_v, ast.Constant) and isinstance(sub_v.value, str) and sub_v.value.strip():
+                                        lit_strings.append(sub_v.value)
+            for lit in dict.fromkeys(lit_strings):
+                ls = lit.strip()
+                if len(ls) > 300:
+                    continue
+                # 形如文件路径/脚本名的字面量（以脚本后缀结尾或含路径分隔符且无空格命令词）：作为子脚本候选验证
+                looks_path = (
+                    ls.lower().endswith((".py", ".pyw", ".sh", ".bash", ".ps1", ".bat", ".cmd"))
+                    or (("/" in ls or "\\" in ls) and " " not in ls and not ls.startswith("-"))
+                )
+                if looks_path and not ls.startswith("-"):
+                    for inv in extract_script_invocations("python " + shlex.quote(ls), cwd, script_dir):
+                        # 仅当该文件真实存在于磁盘时才递归（_scan_script_file 自身也检查 isfile）
+                        if inv["kind"] != "python_inline" and os.path.isfile(inv["path"]):
+                            child_scripts.append(inv)
+                # 形如命令字面量（含删除/敏感/高危动作特征）的字符串片段：走 shell 规则扫描兜底
+                if re.search(r"\b(rm\s+-[a-zA-Z]*[rf]|shutil\.rmtree|Remove-Item|rmdir|del\s+/|os\.remove|git\s+reset|curl\b|cat\s+[^\n]*\.env|\.ssh/id_|\.guard)\b", ls, re.I):
+                    h_lit = _scan_shell_text(ls, cwd, policy, budget)
+                    if h_lit:
+                        h_lit["reason"] = f"子进程参数字面量兜底扫描命中：{h_lit['reason']}"
+                        best = _merge_hit(best, h_lit)
 
         # open(path, mode) 读取敏感文件 / 写入自保护文件
         if leaf == "open" and full in ("open", "io.open", "pathlib.Path.open", "Path.open"):
