@@ -1,0 +1,10 @@
+{
+  "name": "pocket-guard",
+  "version": "0.3.0",
+  "description": "Deterministic PreToolUse guardrail, audit ledger and optional anti-false-claim Stop verifier for Claude Code.",
+  "author": {
+    "name": "zhrl55-svg"
+  },
+  "license": "MIT",
+  "keywords": ["security", "hooks", "guardrails", "audit", "verification"]
+}

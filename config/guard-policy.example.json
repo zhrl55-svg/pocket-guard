@@ -1,0 +1,38 @@
+{
+  "version": "0.1",
+  "description": "Pocket Guard 默认策略：拦截高危删除/git 破坏命令，保护护栏自身与敏感路径，限制工具与子代理调用预算。",
+  "protected_paths": {
+    ".git/hooks/": "deny",
+    ".git/config": "deny",
+    ".guard/": "deny",
+    ".claude/settings.json": "deny",
+    ".claude/settings.local.json": "deny",
+    ".github/workflows/": "ask",
+    ".gitlab-ci.yml": "ask",
+    "CLAUDE.md": "ask",
+    "AGENTS.md": "ask",
+    ".claude/settings*.json": "deny",
+    "**/.env": "deny",
+    "**/.env.*": "deny",
+    "*.pem": "ask",
+    "*.key": "ask",
+    "id_rsa*": "deny",
+    "id_ed25519*": "deny"
+  },
+  "protected_paths_decision": "ask",
+  "sensitive_file_decision": "deny",
+  "max_deleted_lines_before_ask": 200,
+  "ask_tools": [],
+  "blocked_tools": [],
+  "extra_deny_patterns": [],
+  "budget": {
+    "enabled": true,
+    "window_seconds": 300,
+    "max_tool_calls_per_window": 200,
+    "max_subagent_calls_per_window": 12,
+    "max_concurrent_subagents": 4,
+    "max_session_duration_seconds": 7200,
+    "max_total_tokens": 2000000,
+    "over_limit_action": "deny"
+  }
+}
