@@ -9,3 +9,6 @@ venv/
 .claude/settings.local.json
 *.bak
 reports/
+.pypirc
+.env
+dist/
