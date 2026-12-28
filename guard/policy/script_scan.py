@@ -45,7 +45,7 @@ _SCRIPT_SUFFIX_KIND = {
 # 跨进程文件级 sha256 缓存文件名（放在 .guard/ 下，受自保护规则保护）
 _DISK_CACHE_NAME = "script_scan_cache_v2.json"
 # 扫描器判定逻辑版本盐：任何规则/AST/常量求值改动升级它，强制旧缓存失效
-SCANNER_LOGIC_VERSION = "0.4.0-r6"
+SCANNER_LOGIC_VERSION = "0.4.0-r7"
 _DISK_CACHE_MAX = 512
 
 # 严重度排序：deny > ask > allow
@@ -723,7 +723,7 @@ def _scan_python_ast(
             return None
 
         # Path(...).read_text() / .read_bytes() / .write_text() / .open()
-        if leaf in ("read_text", "read_bytes", "write_text", "open"):
+        if isinstance(node.func, ast.Attribute) and leaf in ("read_text", "read_bytes", "write_text", "open"):
             target_obj = node.func.value
             p_str = _path_expr_str(target_obj)
             if p_str is None and isinstance(target_obj, ast.Name):
@@ -738,7 +738,7 @@ def _scan_python_ast(
                 best = _merge_hit(best, _check_fs_target_in_script(p_str, mode, cwd, policy))
 
         # Path(...).unlink() / .rmdir() 删除目标检查（与 os.remove / os.rmdir 对齐）
-        if leaf in ("unlink", "rmdir"):
+        if isinstance(node.func, ast.Attribute) and leaf in ("unlink", "rmdir"):
             target_obj = node.func.value
             p_str = _path_expr_str(target_obj)
             if p_str is None and isinstance(target_obj, ast.Name):
