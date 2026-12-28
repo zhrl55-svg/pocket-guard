@@ -66,14 +66,14 @@ MUTANTS = [
         "id": "verifier_unknown_to_ok",
         "rel_file": "guard/evidence/verifier.py",
         "description": "无 test_command 的谎报完成直接判 ok",
-        "patterns": [("    elif not test_command or not isinstance(test_command, (list, tuple)):\n        status = \"unknown\"",
-                      "    elif not test_command or not isinstance(test_command, (list, tuple)):\n        status = \"ok\"")],
+        "patterns": [("    elif not test_command or not isinstance(test_command, (list, tuple)) or len(test_command) == 0:\n        status = \"unknown\"",
+                      "    elif not test_command or not isinstance(test_command, (list, tuple)) or len(test_command) == 0:\n        status = \"ok\"")],
     },
     {
         "id": "verifier_ignore_exit_code",
         "rel_file": "guard/evidence/verifier.py",
         "description": "测试非零退出码也判通过 ok（测试失败谎报全过）",
-        "patterns": [("            if proc.returncode == 0:", "            if True:")],
+        "patterns": [("        if proc.returncode == 0:", "        if True:")],
     },
     {
         "id": "trust_poison_allow",

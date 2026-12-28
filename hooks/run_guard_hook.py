@@ -10,6 +10,9 @@ PLUGIN_ROOT = HERE.parent
 
 def main() -> int:
     mode = sys.argv[1] if len(sys.argv) > 1 else "pretool"
+    # Claude Code 传 "session-start" 或 "session_start" 均归一到 CLI 子命令 session-start
+    if mode == "session_start":
+        mode = "session-start"
     try:
         import guard.cli  # noqa: F401
     except Exception:

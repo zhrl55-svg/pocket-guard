@@ -234,28 +234,52 @@ def check_test_command_allowed(
     else:
         custom_list = []
 
-    # 1) 用户显式自定义模板优先匹配（支持模板显式声明含 -c 的夹具命令）
+    # 1) 元字符硬防线对所有命令先生效，防 `pytest *` 模板搭配 `-q; rm` 绕过。
+    #    唯一例外：list argv（subprocess shell=False 执行）且用户**显式**模板含 `-c` 时，
+    #    紧随 `-c` 的 Python 代码参数内部允许出现代码分号 `;`（它不经 shell 解析），
+    #    但命令字符串输入（str）仍严格拒绝一切未引号 shell 控制符，杜绝拼接绕过。
+    explicit_c_template = False
+    for tmpl in custom_list:
+        try:
+            if "-c" in _split_string_cmd(tmpl):
+                explicit_c_template = True
+                break
+        except Exception:
+            pass
+
+    if isinstance(test_command, str):
+        if str_meta_reason is not None:
+            return _not_allowed(str_meta_reason)
+
+    for idx, tok in enumerate(argv):
+        if idx > 0 and argv[idx - 1] == "-c" and explicit_c_template and isinstance(test_command, (list, tuple)):
+            continue  # 显式授权的 -c 代码体（shell=False 直传解释器，不经 shell）
+        meta_err = _argv_has_metachars([tok])
+        if meta_err is not None:
+            return _not_allowed(meta_err)
+
+    # 2) 用户显式自定义模板匹配（模板自身同样不得含元字符；支持精确或前缀 token 匹配）
     for tmpl in custom_list:
         if not tmpl.strip():
             continue
         if _raw_string_has_metachars(tmpl) is not None:
-            # 模板自身含未引号 shell 元字符：非法模板，不能作为放行依据
             continue
         try:
             t_toks = _split_string_cmd(tmpl)
         except ValueError:
             continue
+        # 模板自身非 -c 代码占位 token 不得含元字符
+        bad_tmpl_tok = False
+        for ti, t in enumerate(t_toks):
+            if t == "*" or (ti > 0 and t_toks[ti - 1] == "-c"):
+                continue
+            if _argv_has_metachars([t]):
+                bad_tmpl_tok = True
+                break
+        if bad_tmpl_tok:
+            continue
         if t_toks and _template_matches(t_toks, argv):
             return True, ""
-
-    # 2) 非模板豁免的命令必须过严格元字符检查
-    if isinstance(test_command, str):
-        if str_meta_reason is not None:
-            return _not_allowed(str_meta_reason)
-    else:
-        meta_err = _argv_has_metachars(argv)
-        if meta_err is not None:
-            return _not_allowed(meta_err)
 
     # 3) 内置默认白名单（replace_default 仅在自定义列表非空时生效，防误配空列表锁死）
     replace_default = pol.get("allowed_test_commands_replace_default") is True and bool(custom_list)

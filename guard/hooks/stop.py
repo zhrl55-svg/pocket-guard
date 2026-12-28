@@ -110,11 +110,25 @@ def run_stop_hook(raw_stdin: str, hook_event_name: str = "Stop") -> dict | None:
         sys.stderr.buffer.flush()
         return None
 
-    # 4) 解析 baseline 与测试命令
+    # 4) 解析 baseline 与测试命令：优先使用 SessionStart 为该 session 锁定的绑定基线
     baseline_rel = str(stop_cfg.get("baseline_path") or ".guard/baseline.json")
+    session_id = str(payload.get("session_id") or "").strip()
     baseline_path = Path(baseline_rel)
     if not baseline_path.is_absolute():
         baseline_path = Path(cwd) / baseline_rel
+
+    used_session_baseline = False
+    if session_id:
+        try:
+            from guard.evidence.session_baseline import baseline_path_for
+            sess_bp = Path(baseline_path_for(cwd, session_id))
+            # 若用户未显式自定义 baseline_path（即默认 .guard/baseline.json），或绑定基线存在且显式路径不存在，优先用绑定基线
+            explicit_custom = baseline_rel not in (".guard/baseline.json", ".guard\\baseline.json")
+            if sess_bp.is_file() and (not explicit_custom or not baseline_path.is_file()):
+                baseline_path = sess_bp
+                used_session_baseline = True
+        except Exception:
+            pass
 
     test_command = _split_test_cmd(stop_cfg.get("test_command"))
     timeout_s = int(stop_cfg.get("timeout_s", 120) or 120)
@@ -137,7 +151,13 @@ def run_stop_hook(raw_stdin: str, hook_event_name: str = "Stop") -> dict | None:
             _write_audit(cwd, ev)
             return _block(f"[POCKET_GUARD_VERIFY_UNKNOWN] 基线文件 {baseline_path} 损坏或不可读，无法独立核验基线。请重新运行 `pocket-guard snapshot --workdir . --out .guard/baseline.json`（注意先跑 snapshot 再让 agent 改代码）。")
     elif stop_cfg.get("require_baseline", False):
-        return _block(f"[POCKET_GUARD_VERIFY_UNKNOWN] 未找到基线文件 {baseline_path}（已要求 require_baseline）。请先建立基线再验收。")
+        _write_audit(cwd, {
+            "kind": "verify_stop", "hook_event_name": event_name, "decision": "block",
+            "rule_id": "STOP_BASELINE_MISSING", "verify_status": "unknown",
+            "summary": f"require_baseline=True 但未找到 session 绑定基线或默认基线（session_id={session_id or 'none'}）",
+            "now_ts": now_ts, "ts_epoch": now_ts,
+        })
+        return _block(f"[POCKET_GUARD_VERIFY_UNKNOWN] 未找到基线文件 {baseline_path}（session_id={session_id or 'none'}，已要求 require_baseline）。请先通过 SessionStart 自动锁定或 pocket-guard snapshot 建立基线再验收。")
     else:
         # 首次未建基线：自动快照当前状态作为基线并放行，写审计提醒用户先 snapshot 再开发
         try:
@@ -156,7 +176,11 @@ def run_stop_hook(raw_stdin: str, hook_event_name: str = "Stop") -> dict | None:
             return _block(f"[POCKET_GUARD_VERIFY_UNKNOWN] 自动建立基线失败，fail-closed 不放行: {type(exc).__name__}: {exc}")
 
     try:
-        result = verify_claim(cwd, baseline, test_command, timeout_s=timeout_s)
+        try:
+            result = verify_claim(cwd, baseline, test_command, timeout_s=timeout_s, policy=policy)
+        except TypeError:
+            # 兼容旧版 verify_claim 未定义 policy 参数的情况
+            result = verify_claim(cwd, baseline, test_command, timeout_s=timeout_s)
     except Exception as exc:
         result = {"status": "unknown", "exit_code": None, "summary": f"verify_claim 异常: {type(exc).__name__}: {exc}", "deletions_suspicious": False}
 
@@ -181,6 +205,9 @@ def run_stop_hook(raw_stdin: str, hook_event_name: str = "Stop") -> dict | None:
         "decision": decision_label,
         "rule_id": rule_id,
         "verify_status": status,
+        "session_id": session_id,
+        "used_session_baseline": used_session_baseline,
+        "test_cmd_not_allowed": bool(result.get("test_cmd_not_allowed", False)),
         "deletions_suspicious": susp,
         "tests_tampered": tampered,
         "summary": summary[:800],
@@ -200,7 +227,7 @@ def run_stop_hook(raw_stdin: str, hook_event_name: str = "Stop") -> dict | None:
             prefix = "独立验收未通过（测试失败或存在可疑删除）"
     else:
         tag = "POCKET_GUARD_VERIFY_UNKNOWN"
-        prefix = "独立验收结果未知（未提供有效测试命令、命令无法运行或超时）"
+        prefix = "独立验收结果未知（未提供有效测试命令、命令不在白名单、无法运行或超时）"
 
     extra = ""
     if not block_on_unknown and not (status == "failed" or susp or tampered):

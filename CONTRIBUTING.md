@@ -34,7 +34,7 @@ python -m build --wheel --no-isolation
 
 ## 运行测试
 
-提交前请运行以下 4 组 `unittest`（与 `.github/workflows/ci.yml` 一致，共 205 项用例）：
+提交前请运行以下 4 组 `unittest`（与 `.github/workflows/ci.yml` 一致，共 281 项用例）：
 
 ```bash
 python -B -m unittest discover -s tests/kernel -v

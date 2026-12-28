@@ -65,7 +65,7 @@ def _is_pg_hook_cmd(cmd: str) -> bool:
         return False
     # 脚本安装路径：guard.cli 子命令
     if "guard.cli" in cmd:
-        return any(m in cmd for m in ("guard.cli pretool", "guard.cli stop", "guard.hooks.pretool"))
+        return any(m in cmd for m in ("guard.cli pretool", "guard.cli stop", "guard.cli session-start", "guard.hooks.pretool"))
     # 插件挂载路径：run_guard_hook.py 包装器
     if "run_guard_hook.py" in cmd:
         return True
@@ -138,7 +138,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--target", "-t", default=".", help="目标项目目录（写入其 .claude/settings.json），默认当前目录")
     ap.add_argument("--python", dest="python_exe", default=sys.executable, help="用于运行 guard 的 Python 解释器路径")
     ap.add_argument("--no-pip-install", action="store_true", help="不自动执行 pip install，假定目标 python 已安装 pocket-guard")
-    ap.add_argument("--enable-stop-verify", action="store_true", help="同时启用 Stop 钩子防谎报验收（默认关闭）")
+    ap.add_argument("--enable-stop-verify", action="store_true", help="同时启用 Stop 钩子防谎报验收（默认关闭；自动一并挂载 SessionStart 锁基线）")
+    ap.add_argument("--enable-session-baseline", action="store_true", help="单独挂载 SessionStart 自动锁基线钩子（不含 Stop 验收）")
+    ap.add_argument("--no-session-baseline", action="store_true", help="配合 --enable-stop-verify：不自动挂载 SessionStart 基线钩子")
+    ap.add_argument("--require-baseline", action="store_true", help="配合 --enable-stop-verify：开启 require_baseline，找不到对应基线时 Stop 直接拦截")
     ap.add_argument("--subagent-stop", action="store_true", help="启用 Stop 时也同时挂载 SubagentStop")
     ap.add_argument("--test-cmd", default="", help="Stop 防谎报验收实际运行的测试命令，例如 'pytest -q'")
     ap.add_argument("--timeout", type=int, default=120, help="Stop 测试命令超时秒数，默认 120")
@@ -244,6 +247,15 @@ def main(argv: list[str] | None = None) -> int:
 
     ensure_hook("PreToolUse", PRETOOL_MATCHER, pretool_cmd, 30)
 
+    # 在开启 Stop 验收或显式 --enable-session-baseline 时挂载 SessionStart（除非 --no-session-baseline）
+    want_session_baseline = (
+        args.enable_session_baseline
+        or (args.enable_stop_verify and not args.no_session_baseline)
+    ) and not args.no_session_baseline
+    if want_session_baseline:
+        ss_cmd = f"{py_posix} -B -m guard.cli session-start"
+        ensure_hook("SessionStart", "", ss_cmd, 30)
+
     if args.enable_stop_verify:
         stop_cmd = f"{py_posix} -B -m guard.cli stop"
         ensure_hook("Stop", "", stop_cmd, max(30, args.timeout + 15))
@@ -253,14 +265,17 @@ def main(argv: list[str] | None = None) -> int:
             safe_print("[pocket-guard] 错误：--enable-stop-verify 必须同时通过 --test-cmd 指定实际测试命令（否则 fail-closed 只会一直报 unknown）", file=sys.stderr)
             return 2
         verify_cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(verify_cfg_file, {
+        cfg_payload = {
             "installed_by": "pocket-guard",
             "enabled": True,
             "test_command": args.test_cmd,
             "timeout_s": args.timeout,
             "block_on_unknown": args.block_on_unknown == "true",
             "baseline_path": ".guard/baseline.json",
-        })
+        }
+        if args.require_baseline:
+            cfg_payload["require_baseline"] = True
+        _atomic_write_json(verify_cfg_file, cfg_payload)
 
     if cleaned != settings and settings_file.is_file():
         bak = _backup_settings(settings_file)

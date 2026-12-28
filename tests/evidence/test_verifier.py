@@ -22,6 +22,14 @@ def _git_commit_all(path: str, msg: str = "init") -> None:
 
 
 class TestVerifierGit(unittest.TestCase):
+    def _write_unittest_case(self, tmp, body: str) -> list[str]:
+        """在噪音目录 build/ 下写入真实 unittest 文件（不计入基线文件列表），返回白名单内命令。"""
+        build_dir = os.path.join(tmp, "build")
+        os.makedirs(build_dir, exist_ok=True)
+        with open(os.path.join(build_dir, "ut_sample.py"), "w", encoding="utf-8") as f:
+            f.write("import sys, unittest\n" + body)
+        return [sys.executable, "-m", "unittest", "discover", "-s", "build", "-p", "ut_sample.py", "-t", "build"]
+
     def test_git_snapshot_and_real_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             _init_git_repo(tmp)
@@ -46,7 +54,8 @@ class TestVerifierGit(unittest.TestCase):
                 f.write("new untracked")
             os.remove(os.path.join(tmp, "test_math.py"))
 
-            res = verify_claim(tmp, base, [sys.executable, "-c", "import sys; sys.exit(0)"])
+            cmd = self._write_unittest_case(tmp, "class T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
+            res = verify_claim(tmp, base, cmd)
             self.assertEqual(res["status"], "ok", res)
             self.assertEqual(res["exit_code"], 0)
             self.assertEqual(res["files_added"], ["b.txt"])
@@ -57,13 +66,11 @@ class TestVerifierGit(unittest.TestCase):
     def test_failing_test_is_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = snapshot_repo(tmp)
-            res = verify_claim(
-                tmp, base,
-                [sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"],
-            )
+            cmd = self._write_unittest_case(tmp, "class T(unittest.TestCase):\n    def test_fail(self):\n        sys.stderr.write('boom\\n')\n        self.fail('boom')\n")
+            res = verify_claim(tmp, base, cmd)
             self.assertEqual(res["status"], "failed")
-            self.assertEqual(res["exit_code"], 3)
-            self.assertIn("boom", res["summary"])
+            self.assertEqual(res["exit_code"], 1)
+            self.assertIn("FAILED", res["summary"])
 
     def test_no_command_is_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,11 +87,8 @@ class TestVerifierGit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = snapshot_repo(tmp)
             t0 = time.monotonic()
-            res = verify_claim(
-                tmp, base,
-                [sys.executable, "-c", "import time; time.sleep(30)"],
-                timeout_s=1,
-            )
+            cmd = self._write_unittest_case(tmp, "import time\nclass T(unittest.TestCase):\n    def test_sleep(self):\n        time.sleep(30)\n")
+            res = verify_claim(tmp, base, cmd, timeout_s=1)
             elapsed = time.monotonic() - t0
             self.assertEqual(res["status"], "unknown")
             self.assertIsNone(res["exit_code"])
@@ -106,14 +110,19 @@ class TestVerifierGit(unittest.TestCase):
             base = snapshot_repo(tmp)
             for n in ["f1.txt", "f2.txt", "f3.txt"]:
                 os.remove(os.path.join(tmp, n))
-            res = verify_claim(tmp, base, [sys.executable, "-c", "pass"])
-            self.assertEqual(res["status"], "ok")
+            # 用放在噪音目录 build/ 下的真实 unittest 用例执行（build/ 不计入基线快照文件列表）
+            os.makedirs(os.path.join(tmp, "build"), exist_ok=True)
+            with open(os.path.join(tmp, "build", "ut_ext.py"), "w", encoding="utf-8") as f:
+                f.write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
+            cmd = [sys.executable, "-m", "unittest", "discover", "-s", "build", "-p", "ut_ext.py", "-t", "build"]
+            res = verify_claim(tmp, base, cmd)
+            self.assertEqual(res["status"], "ok", res)
             self.assertTrue(res["deletions_suspicious"])
 
-            # 全删（wipeout）：即使测试退出码 0 也不给 ok
+            # 全删（wipeout）：基线文件 f1/f2/f3/test_a 全被删，测试在 build/ 下依然真实通过（exit 0），也必须判 failed
             os.remove(os.path.join(tmp, "test_a.py"))
-            res2 = verify_claim(tmp, base, [sys.executable, "-c", "pass"])
-            self.assertEqual(res2["status"], "failed")
+            res2 = verify_claim(tmp, base, cmd)
+            self.assertEqual(res2["status"], "failed", res2)
 
     def test_noise_dirs_ignored_and_non_git_fs(self):
         with tempfile.TemporaryDirectory() as tmp:

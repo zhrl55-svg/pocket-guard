@@ -452,6 +452,7 @@ class VerifierClaimTest(_TempMixin, unittest.TestCase):
         Path(d, "src", "__init__.py").write_text("", encoding="utf-8")
         Path(d, "src", "calc.py").write_text("def add(a, b):\n    return a - b  # bug\n", encoding="utf-8")
         Path(d, "tests", "__init__.py").write_text("", encoding="utf-8")
+        Path(d, "tests", "test_sleep_forever.py").write_text("import time, unittest\nclass T(unittest.TestCase):\n    def test_s(self):\n        time.sleep(10)\n", encoding="utf-8")
         Path(d, "tests", "test_calc.py").write_text(
             "import unittest\nfrom src.calc import add\n"
             "class TestCalc(unittest.TestCase):\n"
@@ -478,7 +479,7 @@ class VerifierClaimTest(_TempMixin, unittest.TestCase):
         baseline = self.verifier.snapshot_repo(d)
         res = self.verifier.verify_claim(
             d, baseline,
-            test_command=[sys.executable, "-c", "import time; time.sleep(10)"],
+            test_command=[sys.executable, "-m", "unittest", "tests.test_sleep_forever"],
             timeout_s=1,
         )
         self.assertEqual(res.get("status"), "unknown", f"测试命令超时竟返回 {res.get('status')}（应为 unknown）: {res}")
@@ -486,8 +487,9 @@ class VerifierClaimTest(_TempMixin, unittest.TestCase):
     def test_failing_test_is_failed(self):
         d = self._git_repo()
         baseline = self.verifier.snapshot_repo(d)
-        res = self.verifier.verify_claim(d, baseline, test_command=[sys.executable, "-c", "raise SystemExit(3)"], timeout_s=30)
-        self.assertEqual(res.get("status"), "failed", f"测试退出码 3 竟未判 failed：{res}")
+        Path(d, "tests", "test_fail.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        self.fail('boom')\n", encoding="utf-8")
+        res = self.verifier.verify_claim(d, baseline, test_command=[sys.executable, "-m", "unittest", "tests.test_fail"], timeout_s=30)
+        self.assertEqual(res.get("status"), "failed", f"测试未通过竟未判 failed：{res}")
 
     def test_nonexistent_test_command_is_unknown(self):
         d = self._git_repo()
