@@ -62,6 +62,42 @@ class TestDemoScript(unittest.TestCase):
         en = (REPO_ROOT / "README.en.md").read_text(encoding="utf-8")
         self.assertIn("demo/demo_false_claim.py", en, "英文 README 未引用 demo 脚本")
 
+    def test_demo_supports_english_output(self):
+        """demo 默认英文输出，供 HN/Reddit 等英文渠道使用；--zh 可切中文。"""
+        proc = subprocess.run(
+            [sys.executable, str(DEMO), "--en"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(REPO_ROOT), timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, "英文模式未正常退出")
+        out = proc.stdout
+        # 英文模式下不应出现中文幕标题
+        self.assertNotIn("第 1 幕", out, "--en 模式仍输出中文")
+        for marker in ("Act 1", "Act 2", "Act 3", "Act 4", "block", "assert True"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, out, f"英文输出缺少: {marker}")
+
+    def test_demo_supports_chinese_output(self):
+        """--zh 模式输出中文，与 --en 默认模式并存。"""
+        proc = subprocess.run(
+            [sys.executable, str(DEMO), "--zh"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(REPO_ROOT), timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, "中文模式未正常退出")
+        self.assertIn("第 1 幕", proc.stdout, "--zh 模式未输出中文")
+
+    def test_demo_defaults_to_english(self):
+        """不带参数时默认英文（英文渠道是主要受众）。"""
+        proc = subprocess.run(
+            [sys.executable, str(DEMO)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(REPO_ROOT), timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Act 1", proc.stdout, "默认应为英文输出")
+        self.assertNotIn("第 1 幕", proc.stdout, "默认不应输出中文")
+
 
 if __name__ == "__main__":
     unittest.main()

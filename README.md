@@ -35,12 +35,13 @@ Pocket Guard 会把测试文件的**强度指标**与任务前的基线比对。
 {"decision": "block", "reason": "[POCKET_GUARD_VERIFY_FAILED] 独立验收未通过（测试文件疑似被篡改：断言弱化/跳过/清空）…"}
 ```
 
-实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **186 项全绿**。
+实测数据（44 个对抗载荷：破坏性命令、Shell 混淆包装、密钥外泄、测试篡改）：**修复前 13 个真实绕过 → 修复后 0 个**。变异测试 **10/10 全杀**（得分 1.0）。测试套件 **189 项全绿**。
 
 **直接看效果** —— 不需要 Claude Code、不联网，只用标准库：
 
 ```bash
-python demo/demo_false_claim.py
+python demo/demo_false_claim.py          # 英文（默认）
+python demo/demo_false_claim.py --zh     # 中文
 ```
 
 脚本会在临时目录造一个最小项目，演出四幕：建立基线 → agent 改写断言 → `pytest` 退出 0、CI 全绿 → Pocket Guard 发现强断言数从 1 归零，Stop 钩子返回 `decision: block`，审计账本留下铁证。
@@ -340,7 +341,7 @@ The complete English documentation lives in **[README.en.md](README.en.md)** —
 
 ## 9. 贡献
 
-欢迎 issue 与 PR。提交前请先跑上面四组 `unittest`（共 186 项，当前全绿）。
+欢迎 issue 与 PR。提交前请先跑上面四组 `unittest`（共 189 项，当前全绿）。
 
 ---
 
