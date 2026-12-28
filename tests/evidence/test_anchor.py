@@ -57,12 +57,23 @@ class TestAnchorPath(AnchorTestBase):
         self.assertEqual(len(stem), 32)
         int(stem, 16)  # 必须是合法 hex
 
-        # 路径不同写法（正反斜杠/大小写/尾部 .. 规范化）哈希一致
-        alt = ledger.replace("/", "\\").upper()
+        # 路径规范化：Windows 下大小写不敏感（正/反斜杠/大写等价）；
+        # POSIX 文件系统大小写敏感（不同大小写属于不同账本，锚点也应隔离，防不同项目串锚）。
+        alt_sep = ledger.replace("/", "\\")
         self.assertEqual(
             anchor_path_for(ledger, explicit_dir),
-            anchor_path_for(alt, explicit_dir),
+            anchor_path_for(alt_sep, explicit_dir),
         )
+        if os.name == "nt":
+            self.assertEqual(
+                anchor_path_for(ledger, explicit_dir),
+                anchor_path_for(ledger.upper(), explicit_dir),
+            )
+        else:
+            self.assertNotEqual(
+                anchor_path_for(ledger, explicit_dir),
+                anchor_path_for(ledger.upper(), explicit_dir),
+            )
 
     def test_default_home_dir_when_no_param_or_env(self):
         os.environ.pop("POCKET_GUARD_ANCHOR_DIR", None)

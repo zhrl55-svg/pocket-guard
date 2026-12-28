@@ -22,6 +22,13 @@ INSTALLER = REPO_ROOT / "install-claude-hook.py"
 
 
 def _run(cmd, *, input_text: str | None = None, cwd: str | None = None, env: dict | None = None, shell: bool = False):
+    # Windows 下 npm 全局 CLI 为 claude.cmd，subprocess 不经 shell 直接列表调用会 FileNotFoundError
+    if isinstance(cmd, list) and cmd and isinstance(cmd[0], str) and cmd[0] == "claude" and not shell:
+        which_claude = shutil.which("claude")
+        if which_claude:
+            cmd = [which_claude] + cmd[1:]
+        else:
+            return _run("claude " + " ".join(cmd[1:]), input_text=input_text, cwd=cwd, env=env, shell=True)
     proc = subprocess.run(
         cmd,
         input=input_text,
@@ -56,7 +63,20 @@ def _extract_cmd(settings: dict, event: str) -> str:
     raise AssertionError(f"settings.hooks.{event} 中未找到 pocket-guard 钩子命令: {settings['hooks'].get(event)}")
 
 
+def _safe_print(msg: str) -> None:
+    """UTF-8 安全输出，兼容 Windows cp1252 控制台。"""
+    buf = getattr(sys.stdout, "buffer", None)
+    line = msg + "\n"
+    if buf is not None:
+        buf.write(line.encode("utf-8", errors="replace"))
+        buf.flush()
+    else:
+        sys.stdout.write(line.encode(getattr(sys.stdout, "encoding", None) or "utf-8", errors="replace").decode(getattr(sys.stdout, "encoding", None) or "utf-8", errors="replace"))
+
+
 def main() -> int:
+    import builtins as _b
+    _b.print = _safe_print
     print(f"[e2e] OS={sys.platform}, Python={sys.version.split()[0]}, cwd={REPO_ROOT}")
 
     # 1. 确认 Claude Code CLI 已在 runner 上安装
