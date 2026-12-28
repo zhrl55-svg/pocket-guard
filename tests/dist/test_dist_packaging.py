@@ -154,8 +154,8 @@ class StopHookTest(TempDirMixin, unittest.TestCase):
 
     def test_failed_test_blocks_and_ok_passes(self):
         test_file = self.d / "check.py"
-        test_file.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
-        self._mk_proj(stop_cfg={"enabled": True, "test_command": [sys.executable, "check.py"], "baseline_path": ".guard/baseline.json"})
+        test_file.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.fail('boom')\n", encoding="utf-8")
+        self._mk_proj(stop_cfg={"enabled": True, "test_command": [sys.executable, "-m", "unittest", "check"], "baseline_path": ".guard/baseline.json"})
         # baseline snapshot when no changes
         snap = subprocess.run([sys.executable, "-c", "import sys,json;sys.path.insert(0,sys.argv[1]);from guard.evidence.verifier import snapshot_repo;open(sys.argv[2],'w',encoding='utf-8').write(json.dumps(snapshot_repo(sys.argv[3])))", str(ROOT), str(self.d / ".guard" / "baseline.json"), str(self.d)], capture_output=True)
         self.assertEqual(snap.returncode, 0)
@@ -163,7 +163,7 @@ class StopHookTest(TempDirMixin, unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertEqual(out.get("decision"), "block", f"测试失败必须 block: {out}")
 
-        test_file.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        test_file.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n", encoding="utf-8")
         rc, out, _ = self._run_stop()
         self.assertIsNone(out, f"测试通过应放行: {out}")
 

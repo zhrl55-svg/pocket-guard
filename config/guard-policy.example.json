@@ -33,6 +33,18 @@
     "max_concurrent_subagents": 4,
     "max_session_duration_seconds": 7200,
     "max_total_tokens": 2000000,
-    "over_limit_action": "deny"
+    "over_limit_action": "deny",
+    "include_cache_read_tokens": false,
+    "transcript_auto_tokens": true
+  },
+  "script_scan": {
+    "enabled": true,
+    "max_depth": 3,
+    "max_file_bytes": 2097152
+  },
+  "test_allowlist_enabled": true,
+  "allowed_test_commands": [],
+  "session_baseline": {
+    "enabled": true
   }
 }

@@ -83,8 +83,8 @@ def _resolve_policy(cwd: str) -> tuple[dict | None, str | None, str]:
         return None, f"默认策略文件不可用，已拒绝执行（fail-closed）: {type(exc).__name__}", str(DEFAULT_POLICY_PATH)
 
 
-def _load_budget_state(cwd: str, policy: dict, now_ts: float) -> tuple[dict | None, str | None]:
-    """读取 .guard/budget.json（若有）并结合近期审计账本统计窗口调用次数。"""
+def _load_budget_state(cwd: str, policy: dict, now_ts: float, session_id: str | None = None, transcript_path: str | None = None) -> tuple[dict | None, str | None]:
+    """读取 .guard/budget.json（若有）并结合 transcript 自动 token 与近期审计账本统计预算。"""
     budget_cfg = policy.get("budget", {})
     if not isinstance(budget_cfg, dict) or budget_cfg.get("enabled") is False:
         return None, None
@@ -93,15 +93,40 @@ def _load_budget_state(cwd: str, policy: dict, now_ts: float) -> tuple[dict | No
 
     guard_dir = Path(cwd) / ".guard"
     bfile = guard_dir / "budget.json"
-    state: dict[str, Any] = {"now_ts": now_ts}
+    state: dict[str, Any] = {"now_ts": now_ts, "session_id": session_id, "transcript_path": transcript_path}
     if bfile.exists():
         try:
             raw = json.loads(bfile.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return None, "预算状态文件格式非法（非 JSON 对象），fail-closed"
             state.update(raw)
+            if session_id:
+                state["session_id"] = session_id
+            if transcript_path:
+                state["transcript_path"] = transcript_path
         except Exception as exc:
             return None, f"预算状态文件损坏或不可读，fail-closed: {type(exc).__name__}"
+
+    # 自动读取 Claude Code transcript 统计 token（若配置了 transcript_path + session_id）
+    # 与外部 .guard/budget.json 的 total_tokens 并存取 max（从严，不被较小一方绕过）；
+    # transcript 缺失或不可读时 accumulate_session_tokens 返回 None，自然降级到 budget.json 原逻辑。
+    try:
+        from guard.policy.transcript_budget import accumulate_session_tokens
+        t_res = accumulate_session_tokens(cwd, state.get("session_id"), state.get("transcript_path"), budget_cfg)
+        if t_res is not None:
+            t_total = int(t_res.get("total_tokens", 0))
+            existing_t = state.get("total_tokens")
+            try:
+                existing_t_f = float(existing_t) if existing_t is not None else None
+            except (TypeError, ValueError):
+                existing_t_f = None
+            state["total_tokens"] = max(t_total, existing_t_f) if existing_t_f is not None else t_total
+            state["token_source"] = "transcript"
+            state["token_breakdown"] = t_res.get("breakdown", {})
+            state["token_fields"] = t_res.get("fields", [])
+    except Exception:
+        # token 自动统计异常绝不抛崩 hook 或放宽限制：保留 budget.json 既有状态继续判定
+        pass
 
     # 从审计账本尾部估算窗口内真实工具调用与子代理调用频率（跨 hook 进程累计）
     window_s = float(budget_cfg.get("window_seconds", 300))
@@ -331,8 +356,14 @@ def run_pretool_hook(raw_stdin: str) -> dict | None:
         ok, err = _append_audit(cwd, ev)
         return _hook_output("deny", f"[POLICY_LOAD_FAILED] {reason}")
 
-    # 3. 预算状态
-    budget_state, budget_err = _load_budget_state(cwd, policy, now_ts)
+    # 3. 预算状态（优先消费 Claude Code 原生 transcript_path + session_id 自动算账）
+    session_id = payload.get("session_id")
+    transcript_path = payload.get("transcript_path")
+    budget_state, budget_err = _load_budget_state(
+        cwd, policy, now_ts,
+        str(session_id) if session_id else None,
+        str(transcript_path) if transcript_path else None,
+    )
     if budget_err:
         ev = _build_audit_event(tool_name, tool_input, "deny", "BUDGET_STATE_INVALID", ["fail_closed"], now_ts, cwd)
         _append_audit(cwd, ev)
@@ -357,6 +388,29 @@ def run_pretool_hook(raw_stdin: str) -> dict | None:
         decision, reason = _maybe_guard_skill_path(tool_name, eval_input, cwd, decision, reason)
         if decision != res["decision"] and rule_id == "DEFAULT_ALLOW":
             rule_id = "TRUST_SKILL_SCAN"
+
+    # 4b. 被执行脚本内容扫描（堵「先 Write 藏恶意代码脚本再 python x.py」绕过，A 包）
+    from guard.policy.rules import SHELL_TOOL_NAMES
+    if decision != "deny" and (tool_name.lower() in SHELL_TOOL_NAMES or isinstance(eval_input.get("command"), str) and tool_name.lower() in ("", "bash")):
+        cmd_str = eval_input.get("command", "")
+        if isinstance(cmd_str, str) and cmd_str.strip():
+            try:
+                from guard.policy.script_scan import check_shell_script_execution
+                sc_hit = check_shell_script_execution(cmd_str, policy, cwd)
+            except Exception as exc:
+                sc_hit = {
+                    "decision": "ask",
+                    "reason": f"脚本内容扫描模块异常（{type(exc).__name__}），保守转人工确认",
+                    "rule_id": "SCRIPT_SCAN_IMPORT_ERROR",
+                    "tags": ["script_scan", "fail_safe"],
+                }
+            if sc_hit is not None:
+                sc_dec = sc_hit.get("decision", "ask")
+                if sc_dec == "deny" or (sc_dec == "ask" and decision == "allow"):
+                    decision = sc_dec
+                    reason = str(sc_hit.get("reason", reason))
+                    rule_id = str(sc_hit.get("rule_id", "SCRIPT_SCAN"))
+                    tags = list(tags) + [t for t in sc_hit.get("tags", []) if t not in tags]
 
     # 5. 审计账本写入：写不进账本就不执行
     ev = _build_audit_event(tool_name, tool_input, decision, rule_id, tags, now_ts, cwd)

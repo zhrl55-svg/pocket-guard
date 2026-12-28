@@ -45,7 +45,7 @@ def _parse_flags(argv: list[str]) -> tuple[dict[str, object], list[str]]:
     """轻量参数解析（避免钩子高频启动时加载重型解析器）：支持 --key value、--key=value 与布尔开关。"""
     opts: dict[str, object] = {}
     positional: list[str] = []
-    flags_bool = {"json"}
+    flags_bool = {"json", "no-anchor", "no-pip-install"}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -96,8 +96,14 @@ def cmd_pretool(argv: list[str]) -> int:
 
 def cmd_verify_ledger(argv: list[str]) -> int:
     from guard.evidence.ledger import verify_ledger
-    path = argv[0] if argv else ".guard/audit.jsonl"
-    res = verify_ledger(path)
+    opts, pos = _parse_flags(argv)
+    path = pos[0] if pos else ".guard/audit.jsonl"
+    check_anchor = not bool(opts.get("no-anchor", False))
+    try:
+        res = verify_ledger(path, check_anchor=check_anchor)
+    except TypeError:
+        # 兼容旧签名 verify_ledger(path)（例如在 --no-anchor 关闭锚点时也能跑）
+        res = verify_ledger(path) if check_anchor else verify_ledger(path)
     _write_stdout_utf8(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
     if isinstance(res, dict) and res.get("ok") is True:
         return 0
@@ -148,7 +154,18 @@ def cmd_verify(argv: list[str]) -> int:
     workdir = str(opts.get("workdir") or (pos[0] if pos else "."))
     baseline_arg = opts.get("baseline")
     if not baseline_arg:
-        baseline_arg = os.path.join(workdir, ".guard", "baseline.json")
+        # 若调用方给了 --session-id 且存在该 session 绑定基线，优先使用；否则回退全局默认 baseline.json
+        sid_arg = opts.get("session-id")
+        bound_path = None
+        if sid_arg:
+            try:
+                from guard.evidence.session_baseline import baseline_path_for
+                cand = baseline_path_for(workdir, str(sid_arg))
+                if os.path.isfile(cand):
+                    bound_path = cand
+            except Exception:
+                bound_path = None
+        baseline_arg = bound_path or os.path.join(workdir, ".guard", "baseline.json")
 
     try:
         if str(baseline_arg) == "-":
@@ -203,6 +220,9 @@ def cmd_verify(argv: list[str]) -> int:
     _write_stdout_utf8(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
     status = res.get("status")
     susp = bool(res.get("deletions_suspicious"))
+    # 测试命令被白名单拒绝：严格返回 unknown(3)，绝不因其它标志变成 failed(1)
+    if res.get("test_cmd_not_allowed") is True or status == "unknown":
+        return 3
     if status == "ok" and not susp:
         return 0
     if status == "failed" or susp:
@@ -240,6 +260,15 @@ def cmd_stop(argv: list[str], hook_event_name: str = "Stop") -> int:
     return 0
 
 
+def cmd_session_start(argv: list[str]) -> int:
+    from guard.hooks.session_start import run_session_start_hook
+    raw = _read_stdin_utf8()
+    result = run_session_start_hook(raw)
+    if result:
+        _write_stdout_utf8(json.dumps(result, ensure_ascii=False) + "\n")
+    return 0
+
+
 def cmd_judge_tool(argv: list[str]) -> int:
     # 供 Codex / Cursor / 自研 agent 调用：对纯 JSON 工具调用做策略判定（不写钩子协议包装）。
     from guard.hooks.pretool import run_pretool_hook
@@ -267,12 +296,14 @@ USAGE = """Pocket Guard — AI 编程代理确定性护栏与防谎报独立验�
 
 用法：pocket-guard <子命令> [参数]
   pretool                           Claude Code PreToolUse 钩子（stdin 读 hook JSON，stdout 输出 hookSpecificOutput）
-  verify-ledger [path]              校验哈希链审计账本（默认 .guard/audit.jsonl），ok 退出码 0
+  verify-ledger [path] [--no-anchor]
+                                    校验哈希链审计账本与外部链头锚点（默认 .guard/audit.jsonl），ok 退出码 0
   snapshot --workdir DIR --out FILE 保存工作区基线快照 JSON
-  verify --workdir DIR --baseline FILE [--test-cmd "pytest -q"] [--timeout 120] [--json-out FILE]
+  verify --workdir DIR [--baseline FILE] [--session-id ID] [--test-cmd "pytest -q"] [--timeout 120] [--json-out FILE]
                                     独立实跑测试并输出三态 JSON：ok(退出码 0) / failed(1) / unknown(3)
   scan-skill DIR [--trusted-pubkey HEX]
                                     扫描第三方 Skill/插件投毒：allow(0) / deny(1) / review(4)
+  session-start                     Claude Code SessionStart 钩子（自动按会话锁基线，防 compact/resume 洗白）
   stop                              Claude Code Stop 钩子（防谎报验收，默认关闭，需显式开启）
   stop-subagent                     Claude Code SubagentStop 钩子
   judge-tool                        非 Claude Code agent 通用判定：stdin 传 {"tool_name","tool_input","cwd"}，stdout 输出 {"decision","reason"}（退出码 allow=0/ask=4/deny=1）
@@ -295,6 +326,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_verify(rest)
     if cmd == "scan-skill":
         return cmd_scan_skill(rest)
+    if cmd == "session-start":
+        return cmd_session_start(rest)
     if cmd == "stop":
         return cmd_stop(rest, "Stop")
     if cmd in ("stop-subagent", "subagent-stop"):
